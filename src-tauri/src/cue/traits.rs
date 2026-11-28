@@ -452,6 +452,13 @@ pub trait Cue: Send {
         false
     }
 
+    /// True when a running container is parked at a manual GO boundary and
+    /// has no active child playback. Used by runtime summaries to distinguish
+    /// an idle Sequential Group from a cue that is currently playing.
+    fn waiting_for_go(&self) -> bool {
+        false
+    }
+
     /// A container's active post-wait deadline for a completed child, expressed
     /// as `(child id, elapsed, total)`. The show loop publishes it in the usual
     /// cue timing event stream.

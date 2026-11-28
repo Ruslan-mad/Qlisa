@@ -313,6 +313,8 @@ export interface CueSummary {
   presentation_video_layout?: PresentationVideoLayout | null;
   /** For running Sequential/Playlist Group cues: ID of the currently active child. */
   active_child_id?: string;
+  /** True for a Sequential Group parked at a manual GO boundary without active child playback. */
+  waiting_for_go?: boolean;
   /** Runtime-only current slide for Presentation navigation. */
   presentation_current_child_id?: string | null;
   /** Number-only master and timed action metadata. */
@@ -907,6 +909,7 @@ export interface WorkspaceCueCatalogEntry {
   state: CueState;
   color: CueColor;
   duration_ms: number | null;
+  group_mode?: GroupMode;
   file_path?: string | null;
   file_duration_ms?: number | null;
   media_source_revision?: string;
@@ -917,6 +920,8 @@ export interface WorkspaceCueCatalogEntry {
   /** Runtime-only current slide for Presentation navigation. */
   presentation_current_child_id?: string | null;
   output_patch_name?: string | null;
+  /** Runtime-only Sequential Group state: parked at a manual GO boundary with no active child. */
+  waiting_for_go?: boolean;
   children?: WorkspaceCueCatalogEntry[];
 }
 

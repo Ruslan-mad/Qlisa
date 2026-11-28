@@ -255,8 +255,11 @@ function CueRowImpl({
     );
   }
 
-  const isRunning  = cue.state === "running";
-  const isPaused   = cue.state === "paused";
+  const waitingForGo = cue.cue_type === "group"
+    && cue.group_mode === "sequential"
+    && cue.waiting_for_go === true;
+  const isRunning  = cue.state === "running" && !waitingForGo;
+  const isPaused   = cue.state === "paused" && !waitingForGo;
   const isDisabled = cue.is_disabled ?? false;
   const isBroken   = cue.is_broken ?? false;
   // Keep the existing backend warning (missing/unassigned media, etc.) and
@@ -295,7 +298,7 @@ function CueRowImpl({
   const warningSeverity = compatibilityStatus === 2 ? "#ef4444" : "#eab308";
 
   const progressPct = durationProgressPercent({
-    state: cue.state,
+    state: waitingForGo ? "standby" : cue.state,
     elapsedMs: timing?.action_elapsed_ms,
     durationMs: cue.duration_ms,
     fileDurationMs: cue.file_duration_ms,

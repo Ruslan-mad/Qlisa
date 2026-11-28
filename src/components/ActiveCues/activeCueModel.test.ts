@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CueSummary, WorkspaceCueCatalogList } from "../../lib/types";
-import { cueProgressPercent, flattenActiveCues, flattenCatalogActiveCues, getActiveCueDisplayRows, getCatalogPauseTargets, getSelectedPauseTargets, migrateRightPanelMode, toggleRightPanel } from "./activeCueModel";
+import { cueProgressPercent, flattenActiveCues, flattenCatalogActiveCues, getActiveCueDisplayRows, getCatalogPauseTargets, getSelectedPauseTargets, migrateRightPanelMode, resolveSequentialGroupClock, toggleRightPanel } from "./activeCueModel";
+import type { CueTiming } from "../../stores/timingStore";
 
 const cue = (id: string, state: CueSummary["state"], children?: CueSummary["children"]): CueSummary => ({
   id, cue_type: "group", number: null, name: id, color: "none", state,
@@ -70,6 +71,43 @@ describe("Active Cues model", () => {
       "running-group", "hidden-running", "hidden-number-child",
       "independent-child", "independent", "other-list",
     ]);
+  });
+
+  it("hides only an idle parked Sequential Group and excludes it from pause targets", () => {
+    const lists: WorkspaceCueCatalogList[] = [{ id: "list", name: "List", cues: [
+      { id: "parked", cue_type: "group", group_mode: "sequential", name: "Parked", number: "1", state: "running", color: "none", duration_ms: 17_000, waiting_for_go: true, is_disabled: false },
+      { id: "paused-parked", cue_type: "group", group_mode: "sequential", name: "Paused", number: "2", state: "paused", color: "none", duration_ms: 17_000, waiting_for_go: true, is_disabled: false },
+      { id: "prewait", cue_type: "group", group_mode: "sequential", name: "Pre-wait", number: "3", state: "running", color: "none", duration_ms: 17_000, waiting_for_go: false, is_disabled: false },
+      { id: "postwait", cue_type: "group", group_mode: "sequential", name: "Post-wait", number: "4", state: "running", color: "none", duration_ms: 17_000, waiting_for_go: false, is_disabled: false },
+    ] }];
+
+    expect(getActiveCueDisplayRows(lists).map(({ id }) => id)).toEqual(["prewait", "postwait"]);
+    expect(getCatalogPauseTargets(lists).map(({ id }) => id)).toEqual(["prewait", "postwait"]);
+  });
+
+  it("uses the latest finite active child clock and drops the countdown when a child is indefinite", () => {
+    const group = {
+      id: "group", cue_type: "group", group_mode: "sequential", state: "running", duration_ms: 17_000,
+      children: [
+        { id: "short", cue_type: "image", state: "running", duration_ms: 5_000, is_disabled: false },
+        { id: "later", cue_type: "video", state: "paused", duration_ms: 7_000, is_disabled: false },
+      ],
+      number: null, name: "Group", color: "none", is_disabled: false,
+    } as WorkspaceCueCatalogList["cues"][number];
+    const timing = (action_elapsed_ms: number, remaining_ms: number): CueTiming => ({
+      elapsed_ms: action_elapsed_ms,
+      action_elapsed_ms,
+      remaining_ms,
+      media_position_ms: null,
+      wait_phase: null,
+      wait_elapsed_ms: null,
+      wait_duration_ms: null,
+    });
+    const clocks = { short: timing(4_000, 1_000), later: timing(2_000, 5_000) };
+    expect(resolveSequentialGroupClock(group, clocks)).toEqual({ elapsedMs: 2_000, remainingMs: 5_000, durationMs: 7_000 });
+
+    group.children?.push({ id: "indefinite", cue_type: "audio", state: "running", duration_ms: null, is_disabled: false });
+    expect(resolveSequentialGroupClock(group, { ...clocks, indefinite: timing(20_000, 0) })).toEqual({ elapsedMs: null, remainingMs: null, durationMs: null });
   });
 
   it("enables global Pause and targets remote running cues when the active list is idle", () => {

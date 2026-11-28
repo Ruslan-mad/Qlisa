@@ -41,6 +41,9 @@ type RowOptions = {
   color?: CueSummary["color"];
   cueType?: CueSummary["cue_type"];
   cueColorStyle?: "stripe" | "full_row";
+  groupMode?: CueSummary["group_mode"];
+  waitingForGo?: boolean;
+  includeDuration?: boolean;
   isGroup?: boolean;
   isSelected?: boolean;
   isDragOver?: boolean;
@@ -53,9 +56,12 @@ type RowOptions = {
 
 function renderRow(state: CueSummary["state"] = "standby", options: RowOptions = {}) {
   workspaceState.theme = options.theme ?? "dark";
+  const visibleDefs = options.includeDuration
+    ? [...columns, { id: "duration", label: "Duration", defaultWidth: 64, minWidth: 48, fixed: false, resizable: true } satisfies ColumnDef]
+    : columns;
   return renderToStaticMarkup(createElement(CueRow, {
-    cue: { ...cue, cue_type: options.cueType ?? cue.cue_type, state, color: options.color ?? cue.color, is_disabled: options.isDisabled ?? false }, cueIndex: 0, gridStyle: { display: "grid", gridTemplateColumns: "28px 20px 40px 64px 49px" },
-    visibleDefs: options.stickyRight ? [...columns.slice(0, 2), { ...columns[2], stickyRight: true }] : columns,
+    cue: { ...cue, cue_type: options.cueType ?? cue.cue_type, group_mode: options.groupMode, waiting_for_go: options.waitingForGo, state, color: options.color ?? cue.color, is_disabled: options.isDisabled ?? false }, cueIndex: 0, gridStyle: { display: "grid", gridTemplateColumns: options.includeDuration ? "28px 20px 40px 64px 49px 64px" : "28px 20px 40px 64px 49px" },
+    visibleDefs: options.stickyRight ? [...visibleDefs.slice(0, 2), { ...visibleDefs[2], stickyRight: true }, ...visibleDefs.slice(3)] : visibleDefs,
     isSelected: options.isSelected ?? false, isAtPlayhead: options.atPlayhead ?? false,
     isDragOver: options.isDragOver, isDragSource: options.isDragSource,
     isGroup: options.isGroup,
@@ -102,6 +108,58 @@ describe("CueRow transport markers", () => {
     expect(html).toContain('aria-label="Next Cue"');
     expect(html).toContain("width:30px");
     expect(html).toContain("height:28px");
+  });
+
+  it("renders a parked Sequential Group as idle and restores active markers after GO", () => {
+    timingState.current = {
+      elapsed_ms: 500, action_elapsed_ms: 500, remaining_ms: 500,
+      media_position_ms: null, wait_phase: null, wait_elapsed_ms: null,
+      wait_duration_ms: null,
+    };
+    const parked = renderRow("running", {
+      cueType: "group", groupMode: "sequential", waitingForGo: true,
+      isGroup: true, atPlayhead: true, includeDuration: true,
+    });
+    expect(parked).not.toContain('role="img" aria-label="Running"');
+    expect(parked).not.toContain("box-shadow:0 0 4px #22c55e");
+    expect(parked).not.toContain("background:rgba(74, 222, 128, 0.28)");
+    expect(parked).not.toContain("var(--wc-bg-running)");
+    expect(parked).toContain('aria-label="Next Cue"');
+
+    const afterGo = renderRow("running", {
+      cueType: "group", groupMode: "sequential", waitingForGo: false,
+      isGroup: true, atPlayhead: true, includeDuration: true,
+    });
+    expect(afterGo).toContain('role="img" aria-label="Running"');
+    expect(afterGo).toContain("box-shadow:0 0 4px #22c55e");
+    expect(afterGo).toContain("background:rgba(74, 222, 128, 0.28)");
+    expect(afterGo).toContain("var(--wc-bg-running)");
+  });
+
+  it("keeps paused children and real pre/post-waits active", () => {
+    const pausedChild = renderRow("paused", { cueType: "audio", waitingForGo: false });
+    expect(pausedChild).toContain("var(--wc-bg-paused)");
+
+    for (const phase of ["pre_wait", "post_wait"] as const) {
+      timingState.current = {
+        elapsed_ms: 250, action_elapsed_ms: 0, remaining_ms: 1000,
+        media_position_ms: null, wait_phase: phase, wait_elapsed_ms: 250,
+        wait_duration_ms: 1000,
+      };
+      const html = renderRow("running", {
+        cueType: "group", groupMode: "sequential", waitingForGo: false,
+        isGroup: true,
+      });
+      expect(html).toContain('role="img" aria-label="Running"');
+      expect(html).toContain("width:calc((100% - 6px) * 0.25)");
+    }
+  });
+
+  it("keeps active visual state for Number and Playlist cues", () => {
+    expect(renderRow("running", { cueType: "number", waitingForGo: true }))
+      .toContain('role="img" aria-label="Running"');
+    expect(renderRow("running", { cueType: "group", groupMode: "playlist", waitingForGo: true, isGroup: true }))
+      .toContain('role="img" aria-label="Running"');
   });
 });
 

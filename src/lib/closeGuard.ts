@@ -7,9 +7,11 @@ import type { CueSummary } from "./types";
  * closing while it is running.
  */
 export function hasActivePlayback(cues: CueSummary[]): boolean {
-  return cues.some((cue) =>
-    cue.state === "running"
-    || cue.state === "paused"
-    || (cue.children ? hasActivePlayback(cue.children) : false),
-  );
+  return cues.some((cue) => {
+    const waitingForGo = cue.cue_type === "group"
+      && cue.group_mode === "sequential"
+      && cue.waiting_for_go === true;
+    const isActive = !waitingForGo && (cue.state === "running" || cue.state === "paused");
+    return isActive || (cue.children ? hasActivePlayback(cue.children) : false);
+  });
 }

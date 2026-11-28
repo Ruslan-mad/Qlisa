@@ -738,6 +738,7 @@ impl GroupCue {
         });
         !live_voice
             && (matches!(child.state(), CueState::Completed | CueState::Standby)
+                || child.is_complete()
                 || child.automatic_completion_duration().map(|d| child.action_elapsed() >= d).unwrap_or(false))
     }
 
@@ -1128,6 +1129,7 @@ impl GroupCue {
             });
             let done = !live_voice
                 && (matches!(child.state(), CueState::Completed | CueState::Standby)
+                    || child.is_complete()
                     || child
                         .automatic_completion_duration()
                         .map(|d| child.action_elapsed() >= d)
@@ -1949,11 +1951,32 @@ impl Cue for GroupCue {
             master.automatic_completion_duration()?;
             return self.duration();
         }
-        let duration = self.duration()?;
-        for child in &self.children {
-            child.automatic_completion_duration()?;
+        if self.number_master_autoplay {
+            let duration = self.duration()?;
+            for child in &self.children {
+                child.automatic_completion_duration()?;
+            }
+            return Some(duration);
         }
-        Some(duration)
+        // Ordinary Groups own their completion through the mode-specific
+        // scheduler and `is_complete()`. Their summed duration is an estimate
+        // for display only; it must not reset a parked Sequential Group or a
+        // child that started late after an absorbed GO.
+        None
+    }
+
+    fn waiting_for_go(&self) -> bool {
+        !self.number_mode
+            && self.mode == GroupMode::Sequential
+            && matches!(self.state, CueState::Running | CueState::Paused)
+            && !self.in_pre_wait
+            && !self.number_master_autoplay
+            && self.seq_done
+            && self.seq_post_wait_until.is_none()
+            && self.has_next_sequential_child()
+            && self.children.iter().all(|child| {
+                child.waiting_for_go() || !cue_tree_is_active(child.as_ref())
+            })
     }
 
     fn media_file_path(&self) -> Option<&std::path::Path> {
@@ -2932,6 +2955,61 @@ mod tests {
         (context, output)
     }
 
+    #[derive(Default)]
+    struct SequentialOutput {
+        active: std::sync::Mutex<std::collections::HashSet<VoiceId>>,
+        stopped: std::sync::Mutex<Vec<VoiceId>>,
+    }
+
+    impl OutputEngineApi for SequentialOutput {
+        fn show_content(&self, _req: ContentRequest<'_>) -> anyhow::Result<VoiceId> {
+            let voice = Uuid::new_v4();
+            self.active.lock().unwrap().insert(voice);
+            Ok(voice)
+        }
+        fn stop_content(&self, voice: VoiceId, _visual_fade_ms: u32, _audio_fade_ms: u32) {
+            self.active.lock().unwrap().remove(&voice);
+            self.stopped.lock().unwrap().push(voice);
+        }
+        fn hard_stop_current(&self) {}
+        fn panic_stop(&self) {}
+        fn video_audio_voice(&self, _voice: VoiceId) -> Option<VoiceId> { None }
+        fn resync_audio_to_video(&self, _voice: VoiceId) {}
+        fn get_voice_opacity(&self, _voice: VoiceId) -> f32 { 1.0 }
+        fn set_voice_opacity(&self, _voice: VoiceId, _opacity: f32) {}
+        fn stop_voice(&self, _voice: VoiceId, _fade_ms: u32) -> anyhow::Result<()> { Ok(()) }
+        fn pause_voice(&self, _voice: VoiceId) -> anyhow::Result<()> { Ok(()) }
+        fn resume_voice(&self, _voice: VoiceId) -> anyhow::Result<()> { Ok(()) }
+        fn seek_voice_ms(&self, _voice: VoiceId, _position_ms: u64) {}
+        fn show_text_overlay(&self, _text: &str, _screen_index: Option<u32>) {}
+        fn clear_text_overlay(&self) {}
+        fn begin_eof_fade_out(&self, _voice: VoiceId, _fade_ms: u32) -> bool { false }
+        fn devamp_voice(&self, _voice: VoiceId, _stop_at_end: bool) {}
+        fn start_preloaded(&self, _voice: VoiceId) -> bool { false }
+        fn is_voice_playing(&self, voice: VoiceId) -> bool {
+            self.active.lock().unwrap().contains(&voice)
+        }
+    }
+
+    fn sequential_context(output: std::sync::Arc<SequentialOutput>) -> CueContext {
+        let (events, _receiver) = unbounded();
+        CueContext::new(
+            AudioEngine::new_silent(&MachineAudioConfig::default()),
+            output,
+            events,
+            0,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            std::sync::Arc::new(DmxEngine::new()),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            256,
+        )
+    }
+
     fn three_slide_presentation() -> (GroupCue, CueId, CueId, CueId) {
         let mut presentation = GroupCue::new_presentation();
         let first = WaitCue::new();
@@ -3185,6 +3263,35 @@ mod tests {
         assert_eq!(number.state(), CueState::Standby);
         assert_eq!(number.children[0].state(), CueState::Standby);
         assert_eq!(number.playlist_loop(), Some(true), "Stop clears runtime but keeps the saved loop setting");
+    }
+
+    #[test]
+    fn number_group_master_keeps_aggregate_fade_deadline() {
+        let context = presentation_context();
+        let mut master = GroupCue::new();
+        master.mode = GroupMode::Sequential;
+        for seconds in [1, 1] {
+            let mut wait = WaitCue::new();
+            wait.set_user_action_duration(Some(Duration::from_secs(seconds))).unwrap();
+            master.children.push(Box::new(wait));
+        }
+        let master_id = master.id();
+
+        let mut number = GroupCue::new_number();
+        number.children.push(Box::new(master));
+        number.set_number_master(master_id).unwrap();
+        number.fade_out = Some(FadeSpec {
+            duration_ms: 500,
+            curve: crate::cue::types::FadeCurve::Linear,
+        });
+
+        number.go(&context).unwrap();
+        let master = &number.children[0];
+        assert_eq!(master.automatic_completion_duration(), Some(Duration::from_secs(2)));
+
+        number.action_started_at = Some(Instant::now() - Duration::from_millis(1_600));
+        number.tick_number(&context).unwrap();
+        assert!(number.number_master_finished, "Number fade-out must use the Group master's aggregate deadline");
     }
 
     #[test]
@@ -3702,6 +3809,167 @@ mod tests {
         }
         g.state = CueState::Running;
         g
+    }
+
+    #[test]
+    fn sequential_group_sum_is_display_only_and_dnc_barrier_keeps_cursor() {
+        let mut group = GroupCue::new();
+        group.mode = GroupMode::Sequential;
+        group.continue_mode = ContinueMode::AutoFollow;
+        let mut first = crate::cue::wait_cue::WaitCue::new();
+        first.set_user_action_duration(Some(Duration::from_secs(5))).unwrap();
+        first.set_continue_mode(ContinueMode::DoNotContinue);
+        let first_id = first.id();
+        let mut second = crate::cue::wait_cue::WaitCue::new();
+        second.set_user_action_duration(Some(Duration::from_secs(12))).unwrap();
+        group.children.push(Box::new(first));
+        group.children.push(Box::new(second));
+        group.state = CueState::Running;
+        group.started_at = Some(Instant::now() - Duration::from_secs(18));
+        group.action_started_at = group.started_at;
+        group.seq_current_id = Some(first_id);
+        group.seq_done = true;
+
+        assert_eq!(group.duration(), Some(Duration::from_secs(17)));
+        assert_eq!(group.automatic_completion_duration(), None);
+        assert!(group.waiting_for_go());
+        assert_eq!(group.active_child_id(), Some(group.children[1].id()));
+        assert!(group.absorbs_go());
+        assert!(!group.is_complete(), "AutoFollow must not skip an unstarted child at a DNC barrier");
+    }
+
+    #[test]
+    fn sequential_waiting_flag_excludes_waits_and_live_descendants() {
+        let mut group = running_seq_group(2);
+        group.seq_current_id = Some(group.children[0].id());
+        group.seq_done = true;
+        assert!(group.waiting_for_go());
+
+        group.in_pre_wait = true;
+        assert!(!group.waiting_for_go());
+        group.in_pre_wait = false;
+        group.seq_post_wait_until = Some(PendingGroupAdvance {
+            due: Instant::now() + Duration::from_secs(1),
+            source_id: group.children[0].id(),
+            source_generation: 0,
+            expected_current_id: group.seq_current_id,
+            require_marker: false,
+            source_paused_at: None,
+        });
+        assert!(!group.waiting_for_go());
+        group.seq_post_wait_until = None;
+
+        group.state = CueState::Paused;
+        assert!(group.waiting_for_go(), "pausing an empty parked group must not make it look like playback");
+        group.state = CueState::Running;
+
+        let mut active = AudioCue::new();
+        active.restore_runtime_state(crate::cue::traits::RuntimeState {
+            state: CueState::Running,
+            voice_id: None,
+            started_at: Some(Instant::now()),
+            action_started_at: Some(Instant::now()),
+        });
+        group.children[0] = Box::new(active);
+        assert!(!group.waiting_for_go(), "overlapping child playback keeps the group active");
+
+        group.number_master_autoplay = true;
+        assert!(!group.waiting_for_go(), "Number master autoplay is not a manual GO barrier");
+    }
+
+    #[test]
+    fn sequential_manual_go_child_survives_old_parent_duration_then_completes_on_its_own_eof() {
+        let output = std::sync::Arc::new(SequentialOutput::default());
+        let context = sequential_context(std::sync::Arc::clone(&output));
+        let image_path = std::env::temp_dir().join(format!("qlisa-sequential-{}.png", Uuid::new_v4()));
+        std::fs::write(&image_path, b"test image fixture").unwrap();
+
+        let mut first = ImageCue::new();
+        first.file_path = Some(image_path.clone());
+        first.set_user_action_duration(Some(Duration::from_secs(5))).unwrap();
+        first.set_continue_mode(ContinueMode::DoNotContinue);
+        let first_id = first.id();
+        let mut late = ImageCue::new();
+        late.file_path = Some(image_path.clone());
+        late.set_user_action_duration(Some(Duration::from_secs(12))).unwrap();
+        let late_id = late.id();
+
+        let mut group = GroupCue::new();
+        group.mode = GroupMode::Sequential;
+        group.continue_mode = ContinueMode::AutoFollow;
+        group.children.push(Box::new(first));
+        group.children.push(Box::new(late));
+        assert_eq!(group.duration(), Some(Duration::from_secs(17)));
+
+        // Start the first child normally, then simulate its real five-second
+        // EOF while retaining the group's sequential cursor at that child.
+        group.go(&context).unwrap();
+        let first_voice = group.children[0].playing_voice_id().unwrap();
+        let finished_at = Instant::now() - Duration::from_secs(6);
+        group.children[0].restore_runtime_state(RuntimeState {
+            state: CueState::Running,
+            voice_id: Some(first_voice),
+            started_at: Some(finished_at),
+            action_started_at: Some(finished_at),
+        });
+        group.tick(&context).unwrap();
+        assert!(output.stopped.lock().unwrap().contains(&first_voice));
+
+        assert_eq!(group.seq_current_id, Some(first_id));
+        assert!(group.waiting_for_go());
+        assert!(!group.is_complete(), "the parent must not auto-follow past an unstarted child");
+
+        // Fire the next child with one second left on the old parent estimate.
+        let stale_parent_start = Instant::now() - Duration::from_secs(16);
+        group.started_at = Some(stale_parent_start);
+        group.action_started_at = Some(stale_parent_start);
+        assert_eq!(group.automatic_completion_duration(), None);
+        let generation = group.execution_generation;
+        group.go(&context).unwrap();
+        assert_eq!(group.execution_generation, generation, "absorbed child GO stays in this group execution");
+        assert_eq!(group.seq_current_id, Some(late_id));
+        let late_voice = group.children[1].playing_voice_id().unwrap();
+
+        // The late child has played for two seconds just as the old parent
+        // estimate expires. Its output is still reported alive by the engine.
+        let child_started = Instant::now() - Duration::from_secs(2);
+        group.children[1].restore_runtime_state(RuntimeState {
+            state: CueState::Running,
+            voice_id: Some(late_voice),
+            started_at: Some(child_started),
+            action_started_at: Some(child_started),
+        });
+        group.action_started_at = Some(Instant::now() - Duration::from_secs(18));
+
+        // Event-loop completion uses automatic_completion_duration; the old
+        // parent duration must not reset a newly-started image or its output.
+        let parent_time_done = group.automatic_completion_duration()
+            .map(|duration| group.action_elapsed() >= duration)
+            .unwrap_or(false);
+        assert!(!parent_time_done);
+        group.tick(&context).unwrap();
+        assert_eq!(group.children[1].state(), CueState::Running);
+        assert_eq!(group.children[1].playing_voice_id(), Some(late_voice));
+        assert!(output.is_voice_playing(late_voice));
+        assert!(!group.is_complete());
+
+        // Once the child's own finite duration and output EOF are reached,
+        // Group reaps it and reaches its normal scheduler completion.
+        let child_end = Instant::now() - Duration::from_secs(13);
+        group.children[1].restore_runtime_state(RuntimeState {
+            state: CueState::Running,
+            voice_id: Some(late_voice),
+            started_at: Some(child_end),
+            action_started_at: Some(child_end),
+        });
+        group.tick(&context).unwrap();
+        assert_eq!(group.children[1].state(), CueState::Standby);
+        assert_eq!(group.children[1].playing_voice_id(), None);
+        assert!(!output.is_voice_playing(late_voice));
+        assert!(output.stopped.lock().unwrap().contains(&late_voice));
+        assert!(group.is_complete());
+
+        let _ = std::fs::remove_file(image_path);
     }
 
     #[test]

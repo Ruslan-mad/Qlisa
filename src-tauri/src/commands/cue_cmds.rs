@@ -189,6 +189,10 @@ pub struct CueSummary {
     /// `None` for Simultaneous groups and non-Group cues.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_child_id: Option<String>,
+    /// True when a Sequential Group is parked for manual GO with no active
+    /// child playback. Runtime-only; never persisted in workspace data.
+    #[serde(default)]
+    pub waiting_for_go: bool,
     /// Runtime-only current slide for Presentation navigation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub presentation_current_child_id: Option<String>,
@@ -233,6 +237,8 @@ pub struct WorkspaceCueCatalogEntry {
     pub state: CueState,
     pub color: CueColor,
     pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_mode: Option<GroupMode>,
     pub file_path: Option<String>,
     pub file_duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -246,6 +252,9 @@ pub struct WorkspaceCueCatalogEntry {
     pub presentation_current_child_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_patch_name: Option<String>,
+    /// True when a Sequential Group is parked for manual GO without active playback.
+    #[serde(default)]
+    pub waiting_for_go: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<WorkspaceCueCatalogEntry>,
 }
@@ -282,6 +291,7 @@ fn catalog_cues(
                 duration_ms: cue.duration().map(|duration| {
                     duration.as_millis().min(u64::MAX as u128) as u64
                 }),
+                group_mode: cue.group_mode(),
                 file_path,
                 file_duration_ms: matches!(
                     cue.cue_type(),
@@ -298,6 +308,7 @@ fn catalog_cues(
                 is_disabled: cue.is_disabled(),
                 presentation_current_child_id: cue.presentation_current_child_id().map(|id| id.to_string()),
                 output_patch_name: patches.name_for(cue.as_ref()),
+                waiting_for_go: cue.waiting_for_go(),
                 children: cue
                     .child_cues()
                     .map(|children| catalog_cues(children, patches, loading))
@@ -822,6 +833,7 @@ fn summarise(
         group_mode: cue.group_mode(),
         playlist_loop: cue.playlist_loop(),
         active_child_id: cue.active_child_id().map(|id| id.to_string()),
+        waiting_for_go: cue.waiting_for_go(),
         presentation_current_child_id: cue.presentation_current_child_id().map(|id| id.to_string()),
         number_master_id: cue.number_master_id().map(|id| id.to_string()),
         number_master_type: cue.number_master_id().and_then(|id| cue.child_cues().and_then(|children| children.iter().find(|child| child.id() == id).map(|child| child.cue_type()))),

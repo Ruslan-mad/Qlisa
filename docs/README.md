@@ -2,10 +2,8 @@
 
 ## Project and contribution
 
-- [Release notes for 1.5.15](RELEASE_NOTES_1.5.15.md) — changes in the current
-  published release.
-- [Release notes for 1.5.14](RELEASE_NOTES_1.5.14.md) — changes in the previous
-  published release.
+- [Release notes for 1.5.24](RELEASE_NOTES_1.5.24.md) — current release.
+- [Release notes for 1.5.23](RELEASE_NOTES_1.5.23.md) — previous release.
 - [Release notes for 1.5.13](RELEASE_NOTES_1.5.13.md) — older release notes.
 - [Release notes for 1.5.12](RELEASE_NOTES_1.5.12.md) — older release notes.
 - [Release notes for 1.5.11](RELEASE_NOTES_1.5.11.md) — older release notes.

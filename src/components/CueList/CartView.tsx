@@ -146,14 +146,17 @@ interface TileProps {
   onOpenInspector: () => void;
 }
 
-function CartTile({ cue, inspectorActive, onMouseDown, onFire, onOpenInspector }: TileProps) {
+export function CartTile({ cue, inspectorActive, onMouseDown, onFire, onOpenInspector }: TileProps) {
   const { t } = useLocale();
   const timing = useTimingStore((s) => s.timings[cue.id]);
   const [hovered, setHovered] = useState(false);
   const [stopHovered, setStopHovered] = useState(false);
 
-  const isRunning   = cue.state === "running";
-  const isPaused    = cue.state === "paused";
+  const waitingForGo = cue.cue_type === "group"
+    && cue.group_mode === "sequential"
+    && cue.waiting_for_go === true;
+  const isRunning   = cue.state === "running" && !waitingForGo;
+  const isPaused    = cue.state === "paused" && !waitingForGo;
   const isCompleted = cue.state === "completed";
 
   const colorAccent = COLOR_SWATCHES[cue.color] ?? "transparent";

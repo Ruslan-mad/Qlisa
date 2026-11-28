@@ -6,7 +6,7 @@ import { useTimingStore } from "../../stores/timingStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { formatDurationMs } from "../CueList/formatDuration";
 import { CueTypeIcon } from "../common/CueTypeIcon";
-import { cueProgressPercent, getActiveCueDisplayRows, type CatalogActiveCue } from "./activeCueModel";
+import { cueProgressPercent, getActiveCueDisplayRows, resolveSequentialGroupClock, type CatalogActiveCue } from "./activeCueModel";
 
 const COLOR_SWATCHES: Record<string, string> = {
   none: "transparent", red: "#ef4444", orange: "#f97316", yellow: "#eab308",
@@ -43,12 +43,16 @@ export function ActiveCuesView() {
 
 function ActiveCueRow({ cue }: { cue: CatalogActiveCue }) {
   const { t } = useLocale();
-  const timing = useTimingStore((s) => s.timings[cue.id]);
+  const timings = useTimingStore((s) => s.timings);
+  const timing = timings[cue.id];
   const isStage = useWorkspaceStore((s) => s.displayPrefs.theme === "stage");
   const paused = cue.state === "paused";
-  const elapsed = timing?.action_elapsed_ms ?? 0;
-  const remaining = cue.duration_ms == null ? null : timing?.remaining_ms ?? Math.max(0, cue.duration_ms - elapsed);
-  const progress = cueProgressPercent(elapsed, cue.duration_ms);
+  const groupClock = resolveSequentialGroupClock(cue, timings);
+  const elapsed = groupClock ? groupClock.elapsedMs : timing?.action_elapsed_ms ?? null;
+  const remaining = groupClock ? groupClock.remainingMs : cue.duration_ms == null ? null : timing?.remaining_ms ?? Math.max(0, cue.duration_ms - (elapsed ?? 0));
+  const progress = groupClock
+    ? groupClock.elapsedMs == null ? null : cueProgressPercent(groupClock.elapsedMs, groupClock.durationMs)
+    : elapsed == null ? null : cueProgressPercent(elapsed, cue.duration_ms);
   const cueColor = COLOR_SWATCHES[cue.color] ?? "transparent";
   const stateColor = isStage ? (paused ? "#fb923c" : "#34d399") : (paused ? "#c2410c" : "#15803d");
   const remainingLabel = remaining == null ? "—" : `−${formatDurationMs(remaining)}`;
@@ -83,7 +87,7 @@ function ActiveCueRow({ cue }: { cue: CatalogActiveCue }) {
         </button>
       </div>
       <div style={{ position: "relative", zIndex: 1, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "0 11px 0 51px", height: 24, color: "var(--wc-text-secondary)", fontSize: 10, fontFamily: "monospace", fontVariantNumeric: "tabular-nums" }}>
-        <span>{formatDurationMs(elapsed)}</span>
+        <span>{elapsed == null ? "—" : formatDurationMs(elapsed)}</span>
         <span style={{ color: stateColor, fontWeight: 700 }}>{paused ? t("activeCues.paused") : t("activeCues.running")}</span>
         <span style={{ color: remaining == null ? "var(--wc-text-muted)" : stateColor }}>{remainingLabel}</span>
       </div>
