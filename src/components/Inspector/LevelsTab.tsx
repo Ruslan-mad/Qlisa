@@ -1,28 +1,40 @@
 import { useCallback, useEffect, useState } from "react";
-import type { AudioCueData, CameraCueData, OutputPatch, VideoCueData } from "../../lib/types";
-import { getNormalizeDb, getOutputPatchTable, setLiveLevel } from "../../lib/commands";
+import type { AudioCueData, CameraCueData, NormalizationProfile, OutputPatch, VideoCueData } from "../../lib/types";
+import { getOutputPatchTable, setLiveLevel } from "../../lib/commands";
+import { canNormalizeCue, profileMatchesSource } from "./normalizationModel";
 import { Field, inputStyle } from "./Field";
 import { Select } from "../common/Select";
 import { LevelMatrixGrid } from "./LevelMatrixGrid";
 import { DragNumber } from "../common/DragNumber";
 import { useLocale } from "../../i18n";
+import { NormalizationDialog } from "./NormalizationDialog";
 
 export function LevelsTab({
   cue,
   isAudio,
   onSave,
+  onSaveNormalization,
+  onSourceExported,
 }: {
   cue: AudioCueData | VideoCueData | CameraCueData;
   isAudio: boolean;
-  onSave: (p: Partial<AudioCueData | VideoCueData | CameraCueData>) => void;
+  onSave: (p: Partial<AudioCueData | VideoCueData | CameraCueData>) => void | boolean | Promise<void | boolean>;
+  onSaveNormalization: (p: { normalization: NormalizationProfile }) => boolean | Promise<boolean>;
+  onSourceExported: () => Promise<void>;
 }) {
   const { t } = useLocale();
   const [volumeDb, setVolumeDb] = useState(cue.volume_db);
   const [pan, setPan] = useState(isAudio ? (cue as AudioCueData).pan : 0);
-  const [normalizing, setNormalizing] = useState(false);
-  const [normalizeError, setNormalizeError] = useState<string | null>(null);
+  const [normalizationOpen, setNormalizationOpen] = useState(false);
   const [patches, setPatches] = useState<OutputPatch[]>([]);
-  const canNormalize = cue.cue_type === "audio";
+  const canNormalize = canNormalizeCue(cue.cue_type);
+  const profile = canNormalize ? (cue as AudioCueData | VideoCueData).normalization ?? null : null;
+  const profileIsCurrent = profile ? profileMatchesSource(profile, {
+    media_source_revision: cue.media_source_revision,
+    start_time_ms: (cue as AudioCueData | VideoCueData).start_time_ms,
+    end_time_ms: (cue as AudioCueData | VideoCueData).end_time_ms,
+    rate: cue.cue_type === "audio" ? (cue as AudioCueData).rate || 1 : 1,
+  }) : false;
 
   useEffect(() => {
     getOutputPatchTable()
@@ -39,7 +51,6 @@ export function LevelsTab({
   useEffect(() => {
     setVolumeDb(cue.volume_db);
     if (isAudio) setPan((cue as AudioCueData).pan);
-    setNormalizeError(null);
   }, [cue.id, cue.volume_db, isAudio, (cue as AudioCueData).pan]);
 
   // While dragging, the value goes straight to the engine so a playing cue
@@ -57,21 +68,6 @@ export function LevelsTab({
     (v: number) => onSave({ pan: v } as Partial<AudioCueData>),
     [onSave]
   );
-
-  const handleNormalize = useCallback(async () => {
-    setNormalizing(true);
-    setNormalizeError(null);
-    try {
-      const db = await getNormalizeDb(cue.id);
-      const rounded = Math.round(db * 10) / 10;
-      setVolumeDb(rounded);
-      commitVolume(rounded);
-    } catch (e) {
-      setNormalizeError(String(e));
-    } finally {
-      setNormalizing(false);
-    }
-  }, [cue.id, commitVolume]);
 
   return (
     <>
@@ -120,35 +116,14 @@ export function LevelsTab({
       </Field>
 
       {canNormalize && (
-        <Field label="">
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <button
-              onClick={() => void handleNormalize()}
-              disabled={normalizing}
-              style={{
-                background: normalizing ? "var(--wc-bg-surface)" : "var(--wc-bg-app)",
-                border: "1px solid var(--wc-border-strong)",
-                borderRadius: 4,
-                color: normalizing ? "var(--wc-text-faint)" : "var(--wc-text-secondary)",
-                cursor: normalizing ? "default" : "pointer",
-                fontSize: 12,
-                padding: "4px 10px",
-                textAlign: "center",
-              }}
-              onMouseEnter={(e) => {
-                if (!normalizing)
-                  (e.currentTarget as HTMLButtonElement).style.color = "var(--wc-text)";
-              }}
-              onMouseLeave={(e) => {
-                if (!normalizing)
-                  (e.currentTarget as HTMLButtonElement).style.color = "var(--wc-text-secondary)";
-              }}
-            >
-              {normalizing ? t("uiFixes.analyzing") : t("sweepUi.normalize")}
-            </button>
-            {normalizeError && (
-              <span style={{ fontSize: 11, color: "#f87171" }}>{normalizeError}</span>
-            )}
+        <Field label={t("normalization.title")}>
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "stretch", gap: 6, minWidth: 0 }}>
+            <button type="button" onClick={() => setNormalizationOpen(true)} className="normalization-action" style={normalizationButtonStyle}>{t("normalization.open")}</button>
+            {profile && <span style={{ display: "block", width: "100%", minWidth: 0, fontSize: 11, lineHeight: 1.35, color: "var(--wc-text-secondary)", overflowWrap: "anywhere" }}>
+              {profile.enabled && profileIsCurrent
+                ? t("normalization.statusActive", { mode: t(profile.mode === "peak" ? "normalization.peak" : "normalization.lufs"), gain: `${profile.gain_db >= 0 ? "+" : ""}${profile.gain_db.toFixed(1)}` })
+                : profile.enabled ? t("normalization.staleProfile") : t("normalization.disabled")}
+            </span>}
           </div>
         </Field>
       )}
@@ -191,6 +166,12 @@ export function LevelsTab({
         deviceChannels={activePatch?.channels ?? []}
         onSave={(m) => onSave({ level_matrix: m } as Partial<AudioCueData>)}
       />
+      {normalizationOpen && canNormalize && <NormalizationDialog cue={cue as AudioCueData | VideoCueData} profile={profile} onSave={onSaveNormalization} onSourceExported={onSourceExported} onClose={() => setNormalizationOpen(false)} />}
     </>
   );
 }
+
+const normalizationButtonStyle: React.CSSProperties = {
+  flex: "0 0 auto", width: "100%", minWidth: 0, minHeight: 32, background: "var(--wc-bg-app)", border: "1px solid var(--wc-border-strong)",
+  borderRadius: 4, color: "var(--wc-text-secondary)", cursor: "pointer", fontSize: 12, padding: "6px 8px",
+};

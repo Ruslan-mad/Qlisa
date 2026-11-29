@@ -3,6 +3,7 @@
 //! direct coupling.
 
 use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
 
 use anyhow::{anyhow, Result};
 use crossbeam_channel::Sender;
@@ -66,6 +67,9 @@ pub struct CueContext {
     /// Output buffer size from machine config — passed to `ensure_input_feed`
     /// so the input stream uses the same period as the output stream.
     pub audio_buffer_size: u32,
+    /// Project directory used to compute stable source revisions for media
+    /// profiles. Cue file paths themselves are resolved absolute at load time.
+    media_project_dir: Option<PathBuf>,
     /// Runtime-only visual ordering anchor inherited by descendants of one
     /// Number run. `None` keeps ordinary cues and Groups ungrouped.
     visual_group_order: Option<u64>,
@@ -106,9 +110,19 @@ impl CueContext {
             fixture_groups: Arc::new(fixture_groups),
             input_patches: Arc::new(input_patches),
             audio_buffer_size,
+            media_project_dir: None,
             visual_group_order: None,
             browser_starts: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn with_media_project_dir(mut self, project_dir: Option<PathBuf>) -> Self {
+        self.media_project_dir = project_dir;
+        self
+    }
+
+    pub fn media_project_dir(&self) -> Option<&std::path::Path> {
+        self.media_project_dir.as_deref()
     }
 
     pub fn record_browser_start(&self, cue_id: uuid::Uuid) {

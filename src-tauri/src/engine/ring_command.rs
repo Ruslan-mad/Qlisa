@@ -122,6 +122,8 @@ pub enum AudioCommand {
     Resume { voice_id: VoiceId },
     /// Set the linear gain for a voice (0.0 = silence, 1.0 = unity).
     SetGain { voice_id: VoiceId, gain: f32 },
+    /// Set the separate static media-normalization multiplier.
+    SetNormalizationGain { voice_id: VoiceId, gain: f32, transition_samples: u32 },
     /// Replace source-file gain automation on a voice. The callback crossfades
     /// from its current gain multiplier over `transition_samples` output frames.
     SetGainEnvelope {

@@ -37,6 +37,7 @@ pub trait AudioEngineApi: Send + Sync {
     /// Release the voice's current slice loop (Devamp Cue).
     fn devamp_voice(&self, voice_id: VoiceId, stop_at_end: bool) -> Result<()>;
     fn set_voice_gain(&self, voice_id: VoiceId, gain: f32) -> Result<()>;
+    fn set_voice_normalization_gain(&self, _voice_id: VoiceId, _gain: f32) -> Result<()> { Ok(()) }
     fn set_voice_gain_envelope(&self, _voice_id: VoiceId, _envelope: crate::cue::gain_envelope::GainEnvelopeRt) -> Result<()> { Ok(()) }
     fn set_voice_muted(&self, voice_id: VoiceId, muted: bool) -> Result<()>;
     fn get_voice_gain(&self, voice_id: VoiceId) -> f32;
@@ -141,6 +142,9 @@ impl AudioEngineApi for AudioEngine {
     }
     fn set_voice_gain(&self, voice_id: VoiceId, gain: f32) -> Result<()> {
         AudioEngine::set_voice_gain(self, voice_id, gain)
+    }
+    fn set_voice_normalization_gain(&self, voice_id: VoiceId, gain: f32) -> Result<()> {
+        AudioEngine::set_voice_normalization_gain(self, voice_id, gain)
     }
     fn set_voice_gain_envelope(&self, voice_id: VoiceId, envelope: crate::cue::gain_envelope::GainEnvelopeRt) -> Result<()> {
         AudioEngine::set_voice_gain_envelope(self, voice_id, envelope)

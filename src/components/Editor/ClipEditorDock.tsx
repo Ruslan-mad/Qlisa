@@ -27,6 +27,7 @@ import { useVideoPreviewTransport } from "../Inspector/mediaPreviewTransport";
 import { applyNumberDragSnap, canReuseNumberWaveformAsset, composeGroupWaveform, cueSourceWindow, numberActionDuration, numberActionLooped, numberActionMaxResizeSpan, numberActionTimelineDeltaToSource, numberGroupTimelineActions, numberMasterDuration, numberMediaLayoutSignature, numberMediaSourceSignature, numberSourceSlicesToAction, numberVisualActions, snapNumberTime, type NumberVisualAction } from "./numberTimelineModel";
 import { useNumberPreviewStore } from "../../stores/numberPreviewStore";
 import { formatDurationMs } from "../CueList/formatDuration";
+import { activeNormalizationMultiplier } from "../Inspector/normalizationModel";
 import { liveTimingLabels as getLiveTimingLabels } from "./liveTimingLabels";
 import { PresentationControls } from "../Presentation/PresentationControls";
 import { resolveLivePresentationOwner } from "../Presentation/presentationNavigation";
@@ -80,6 +81,29 @@ type NumberRangeAsset = {
   windows: VideoFilmstripWindow[];
 };
 
+function cueNormalizationMultiplier(cue: CueSummary): number | null {
+  if (cue.cue_type !== "audio" && cue.cue_type !== "video") return null;
+  return activeNormalizationMultiplier(cue.normalization, {
+    media_source_revision: cue.media_source_revision,
+    start_time_ms: cue.start_time_ms ?? null,
+    end_time_ms: cue.end_time_ms ?? null,
+    rate: cue.cue_type === "audio" ? (cue as CueSummary & { rate?: number }).rate || 1 : 1,
+  });
+}
+
+function numberNormalizationMultipliers(children: CueSummary[]): Record<string, number> {
+  const multipliers: Record<string, number> = {};
+  const visit = (items: CueSummary[]) => {
+    for (const child of items) {
+      const multiplier = cueNormalizationMultiplier(child);
+      if (multiplier !== null) multipliers[child.id] = multiplier;
+      if (child.children) visit(child.children);
+    }
+  };
+  visit(children);
+  return multipliers;
+}
+
 function buildNumberTimelineTracks(
   numberCue: NumberCueData,
   numberAssets: Record<string, NumberMediaAsset>,
@@ -115,6 +139,7 @@ function buildNumberTimelineTracks(
       maxDurationMs: numberActionDuration(action, limitMs),
       looped: action.looped,
       rate: action.cue_type === "audio" ? (action as NumberVisualAction & { rate?: number }).rate ?? 1 : 1,
+      normalizationMultiplier: cueNormalizationMultiplier(action) ?? undefined,
       readonly: true,
     }));
     return [{ id: group.id, name: `Group · ${group.name}`, startMs: baseMs, endMs: limitMs, cueType: "group", readonly: true, segments }];
@@ -122,7 +147,7 @@ function buildNumberTimelineTracks(
   const masterTracks = master?.cue_type === "group"
     ? groupTracks(master, 0, timelineDurationMs, master.name)
     : master
-      ? [{ id: master.id, name: master.name, startMs: 0, endMs: numberMasterDuration(numberCue), sourceStartMs: cueSourceWindow(master).startMs, sourceEndMs: cueSourceWindow(master).endMs, master: true, looped: numberActionLooped(master as NumberVisualAction), rate: master.cue_type === "audio" ? (master as AudioCueData).rate : 1, cueType: master.cue_type as NumberTimelineTrack["cueType"], media: mediaFor(master.id), sourcePath: master.file_path ?? null, sourceRevision: master.media_source_revision ?? null }]
+      ? [{ id: master.id, name: master.name, startMs: 0, endMs: numberMasterDuration(numberCue), sourceStartMs: cueSourceWindow(master).startMs, sourceEndMs: cueSourceWindow(master).endMs, master: true, looped: numberActionLooped(master as NumberVisualAction), rate: master.cue_type === "audio" ? (master as AudioCueData).rate : 1, cueType: master.cue_type as NumberTimelineTrack["cueType"], media: mediaFor(master.id), sourcePath: master.file_path ?? null, sourceRevision: master.media_source_revision ?? null, normalizationMultiplier: cueNormalizationMultiplier(master) ?? undefined }]
       : [];
   const actionTracks: NumberTimelineTrack[] = [];
   for (const action of actions) {
@@ -140,6 +165,7 @@ function buildNumberTimelineTracks(
       sourceEndMs: Math.max(sourceStartMs, action.end_time_ms ?? sourceDurationMs),
       maxDurationMs: numberActionMaxResizeSpan(action, timelineDurationMs), looped: action.looped,
       rate: action.cue_type === "audio" ? (action as NumberVisualAction & { rate?: number }).rate ?? 1 : 1,
+      normalizationMultiplier: cueNormalizationMultiplier(action) ?? undefined,
     });
   }
   return [...masterTracks, ...actionTracks];
@@ -615,6 +641,7 @@ export function ClipEditorDock({
       .then((entries) => {
         if (cancelled || generation !== numberAssetGenerationRef.current) return;
         const assets = Object.fromEntries(entries) as Record<string, NumberMediaAsset>;
+        const normalizationMultipliers = numberNormalizationMultipliers(numberCue.children);
         const addGroupAssets = (children: typeof numberCue.children) => {
           for (const child of children) {
             if (child.cue_type === "group") {
@@ -623,7 +650,7 @@ export function ClipEditorDock({
               // available in the asset map. The group's derived duration is
               // calculated by composeGroupWaveform when no stored duration
               // exists in the serialized summary.
-              assets[child.id] = { cueId: child.id, filePath: null, filmstripKey: null, waveform: composeGroupWaveform(child, Object.fromEntries(Object.entries(assets).map(([id, asset]) => [id, asset.waveform]))), tiles: null };
+              assets[child.id] = { cueId: child.id, filePath: null, filmstripKey: null, waveform: composeGroupWaveform(child, Object.fromEntries(Object.entries(assets).map(([id, asset]) => [id, asset.waveform])), 1200, normalizationMultipliers), tiles: null };
             }
           }
         };
@@ -804,6 +831,9 @@ export function ClipEditorDock({
 
   // ── Painters ─────────────────────────────────────────────────────────────
   const fileDurationS = waveform?.file_duration_s ?? 0;
+  const appliedNormalizationMultiplier = cue && (cue.cue_type === "audio" || cue.cue_type === "video")
+    ? cueNormalizationMultiplier(cue)
+    : null;
   const paintWaveform = useCallback<TrimPainter>(
     (ctx, W, H, startX, endX, view) => {
       ctx.fillStyle = "#0f172a";
@@ -843,11 +873,14 @@ export function ClipEditorDock({
         const peak = rangeMax(peaks, from, to);
         const body = rangeMax(rms, from, to);
         const inRegion = x >= startX && x <= endX;
-        const peakH = Math.max(1, peak * amp);
+        const multiplier = inRegion && appliedNormalizationMultiplier !== null ? appliedNormalizationMultiplier : 1;
+        const peakValue = Math.min(1, peak * multiplier);
+        const peakH = peakValue > 0 ? Math.max(1, peakValue * amp) : 0;
         ctx.fillStyle = inRegion ? "#15803d" : "#14532d";
         ctx.fillRect(x, mid - peakH, 1, peakH * 2);
         if (body > 0) {
-          const bodyH = Math.max(1, body * amp);
+          const bodyValue = Math.min(1, body * multiplier);
+          const bodyH = bodyValue > 0 ? Math.max(1, bodyValue * amp) : 0;
           ctx.fillStyle = inRegion ? "#4ade80" : "#166534";
           ctx.fillRect(x, mid - bodyH, 1, bodyH * 2);
         }
@@ -855,7 +888,7 @@ export function ClipEditorDock({
       ctx.fillStyle = "rgba(74, 222, 128, 0.35)";
       ctx.fillRect(0, mid - 0.5, W, 1);
     },
-    [waveform, fileDurationS, isNumber],
+    [waveform, fileDurationS, isNumber, appliedNormalizationMultiplier],
   );
 
   const paintFilmstrip = useCallback<TrimPainter>(
@@ -1605,10 +1638,11 @@ function LiveMediaDock({
     })).then((entries) => {
       if (cancelled) return;
       const assets = Object.fromEntries(entries) as Record<string, NumberMediaAsset>;
+      const normalizationMultipliers = numberNormalizationMultipliers(generationCue.children);
       const addGroups = (items: CueSummary[]) => items.forEach((item) => {
         if (item.cue_type !== "group") return;
         addGroups(item.children ?? []);
-        assets[item.id] = { cueId: item.id, filePath: null, filmstripKey: null, waveform: composeGroupWaveform(item, Object.fromEntries(Object.entries(assets).map(([id, asset]) => [id, asset.waveform]))), tiles: null };
+        assets[item.id] = { cueId: item.id, filePath: null, filmstripKey: null, waveform: composeGroupWaveform(item, Object.fromEntries(Object.entries(assets).map(([id, asset]) => [id, asset.waveform])), 1200, normalizationMultipliers), tiles: null };
       });
       addGroups(generationCue.children);
       setNumberAssets(assets);
@@ -1691,6 +1725,9 @@ function LiveMediaDock({
     master: true,
     cueType: cueType as "audio" | "video" | "image",
     media: { waveform, tiles },
+      normalizationMultiplier: cue && (cue.cue_type === "audio" || cue.cue_type === "video") ? cueNormalizationMultiplier(cue) ?? undefined : undefined,
+      normalizationStartMs: cue && (cue.cue_type === "audio" || cue.cue_type === "video") ? cue.start_time_ms ?? 0 : undefined,
+      normalizationEndMs: cue && (cue.cue_type === "audio" || cue.cue_type === "video") ? cue.end_time_ms ?? durationMs : undefined,
   }] : [];
   const tabControls = (
     <div role="tablist" aria-label="Clip editor view" style={{ display: "flex", gap: 2, flexShrink: 0 }}>

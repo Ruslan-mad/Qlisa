@@ -27,7 +27,7 @@ use commands::{
     cue_cmds::{
         add_cue, add_cue_to_group, add_number_action, add_targeted_cue, bulk_update_cues,
         clear_cue_numbers, control_cue_preview, duplicate_cue, duplicate_cues, get_all_cues, get_cue, get_cues, get_workspace_cue_catalog,
-        get_media_thumbnail, get_normalize_db, get_output_window_visible, get_playhead,
+        get_media_thumbnail, get_output_window_visible, get_playhead,
         get_workspace_snapshot,
         get_video_filmstrip, get_video_filmstrip_range, get_waveform_peaks, group_cues,
         identify_output_screen, list_camera_devices, list_ndi_sources, list_video_screens,
@@ -85,6 +85,7 @@ use commands::{
     },
     preflight_cmds::{check_workspace, relink_media},
     recovery_cmds::{check_recovery, discard_recovery, restore_recovery},
+    normalization_cmds::{analyze_audio_normalization, cancel_audio_normalization, export_audio_normalization},
     timecode_cmds::{
         get_cue_tc_trigger, get_cuelist_tc_config, get_tc_config, get_tc_position,
         list_tc_midi_input_ports, set_cue_tc_trigger, set_cuelist_tc_config, set_tc_config,
@@ -700,7 +701,9 @@ pub fn run() {
             set_image_file,
             set_midi_file,
             get_waveform_peaks,
-            get_normalize_db,
+            analyze_audio_normalization,
+            cancel_audio_normalization,
+            export_audio_normalization,
             probe_cue_media,
             analyze_media_compatibility,
             start_media_conversion,

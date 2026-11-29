@@ -122,6 +122,7 @@ export function TrimStrip({
   onExpand,
   dragPreview,
   sliceMarkersMs,
+  readOnly = false,
 }: {
   durationMs: number;
   /** Committed start marker (ms); null = file start. */
@@ -145,6 +146,8 @@ export function TrimStrip({
   /** Slice boundaries (ms) drawn as read-only dashed yellow lines —
    *  edited in the clip editor dock, shown here for context. */
   sliceMarkersMs?: number[];
+  /** Draw trim context without allowing edits (e.g. normalization preview). */
+  readOnly?: boolean;
 }) {
   const { t } = useLocale();
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -320,7 +323,7 @@ export function TrimStrip({
         <span style={{ color: TRIM_START_COLOR }}>▶ {fmtS(effStartMs)}s</span>
         <span>{centerLabel ?? (durationMs > 0 ? `${(durationMs / 1000).toFixed(2)}s` : "—")}</span>
         <span style={{ color: TRIM_END_COLOR }}>■ {fmtS(effEndMs)}s</span>
-        {onExpand && (
+          {onExpand && (
           <button
             onClick={onExpand}
             title={t("sweepUi.openWaveform")}
@@ -349,13 +352,13 @@ export function TrimStrip({
           cursor: dragging ? "ew-resize" : "default",
           touchAction: "none",
         }}
-        onPointerDown={handlePointerDown}
+        onPointerDown={readOnly ? undefined : handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
         onLostPointerCapture={handlePointerCancel}
       />
-      <div
+      {!readOnly && <div
         style={{
           fontSize: 10,
           color: "var(--wc-text-faint)",
@@ -364,7 +367,7 @@ export function TrimStrip({
         }}
       >
         Drag blue (start) or orange (end) marker to trim
-      </div>
+      </div>}
     </div>
   );
 }

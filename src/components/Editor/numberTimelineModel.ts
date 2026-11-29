@@ -29,6 +29,7 @@ type NumberMediaIdentityCue = CueSummary & {
   display_duration_ms?: number | null;
   cached_duration_ms?: number | null;
   loop_count?: number | null;
+  rate?: number;
   slices?: { markers?: number[]; play_counts?: number[] } | null;
   playlist_loop?: boolean;
   children?: NumberMediaIdentityCue[];
@@ -66,8 +67,17 @@ function mediaLayoutTree(cues: readonly NumberMediaIdentityCue[]): unknown[] {
     cue.group_mode,
     cue.playlist_loop,
     cue.loop_count,
+    cue.rate ?? null,
     cue.slices?.markers ?? null,
     cue.slices?.play_counts ?? null,
+    cue.normalization ? [
+      cue.normalization.enabled,
+      cue.normalization.source_revision,
+      cue.normalization.start_time_ms,
+      cue.normalization.end_time_ms,
+      cue.normalization.rate,
+      cue.normalization.gain_db,
+    ] : null,
     mediaLayoutTree(cue.children ?? []),
   ]);
 }
@@ -235,6 +245,7 @@ export function composeGroupWaveform(
   group: CueSummary,
   assets: Record<string, WaveformAsset>,
   bins = 1200,
+  normalizationMultipliers: Record<string, number> = {},
 ): WaveformData | null {
   const segments = groupAudioSegments(group);
   // Group summaries often have no stored duration. Derive it from their
@@ -247,6 +258,7 @@ export function composeGroupWaveform(
   for (const segment of segments) {
     const source = assets[segment.cueId];
     if (!source?.peaks.length) continue;
+    const gain = normalizationMultipliers[segment.cueId] ?? 1;
     contributed = true;
     const startBin = Math.max(0, Math.floor((segment.startMs / totalMs) * bins));
     const endBin = Math.min(bins, Math.ceil((segment.endMs / totalMs) * bins));
@@ -256,8 +268,8 @@ export function composeGroupWaveform(
       const rate = Number.isFinite(segment.rate) && (segment.rate ?? 0) > 0 ? segment.rate! : 1;
       const sourceMs = segment.sourceStartMs + Math.max(0, Math.min(sourceSpan, (timelineMs - segment.startMs) * rate));
       const sourceBin = Math.min(source.peaks.length - 1, Math.max(0, Math.floor((sourceMs / Math.max(1, source.file_duration_s * 1000)) * source.peaks.length)));
-      peaks[bin] = Math.max(peaks[bin], source.peaks[sourceBin] ?? 0);
-      rms[bin] = Math.max(rms[bin], source.rms[sourceBin] ?? 0);
+      peaks[bin] = Math.max(peaks[bin], Math.min(1, (source.peaks[sourceBin] ?? 0) * gain));
+      rms[bin] = Math.max(rms[bin], Math.min(1, (source.rms[sourceBin] ?? 0) * gain));
     }
   }
   return contributed ? { peaks, rms, file_duration_s: totalMs / 1000 } : null;

@@ -6,7 +6,7 @@
 // type are shown.
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ScriptCueData, AudioCueData, BrowserCueData, CameraCueData, CueSummary, CueType, DevampCueData, FadeCueData, ImageCueData, LightCueData, MemoCueData, MicCueData, MidiCueData, MidiFileCueData, NumberCueData, OscCueData, StopCueData, TextCueData, TimecodeCueData, TimerCueData, VideoCueData, WaitCueData } from "../../lib/types";
+import type { ScriptCueData, AudioCueData, BrowserCueData, CameraCueData, CueSummary, CueType, DevampCueData, FadeCueData, ImageCueData, LightCueData, MemoCueData, MicCueData, MidiCueData, MidiFileCueData, NormalizationProfile, NumberCueData, OscCueData, StopCueData, TextCueData, TimecodeCueData, TimerCueData, VideoCueData, WaitCueData } from "../../lib/types";
 import { isCommandCueType } from "../../lib/types";
 import { getCue, setPlaylistLoop, updateCue } from "../../lib/commands";
 import { BasicsTab } from "./BasicsTab";
@@ -206,9 +206,18 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
   const isBrowser = type === "browser";
   const isMidiFile = type === "midi_file";
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const save = async (partial: Partial<any>) => {
+  const refreshExportedSource = async () => {
     const targetCueId = cueData.id;
+    const refreshed = await getCue(targetCueId);
+    if (currentSelectedCueId.current !== targetCueId) return;
+    setCueData({ ...refreshed, cue_type: type } as CueData);
+  };
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function save(partial: { normalization: NormalizationProfile }): Promise<boolean>;
+  function save(partial: Partial<any>): Promise<void>;
+  async function save(partial: Partial<any>): Promise<boolean | void> {
+    const targetCueId = cueData!.id;
     const submittedSelectionKey = selectionKey;
     const submittedSelectionIds = [...selectedCueIds];
     const ticket = { cueId: targetCueId, generation: ++singleSaveGeneration.current };
@@ -233,7 +242,7 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
       }
     };
 
-    await persistCurrentThenCommit(
+    const committed = await persistCurrentThenCommit(
       persist,
       isCurrent,
       () => {
@@ -252,7 +261,8 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
         setFormRevision((revision) => revision + 1);
       },
     );
-  };
+    if ("normalization" in partial) return committed;
+  }
 
   const saveQuick = async (partial: Record<string, unknown>) => {
     if (quickSavePendingRef.current) return;
@@ -401,7 +411,7 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
           />
         )}
         {activeTab === "levels" && (isAudio || isVideo || isCamera) && (
-          <LevelsTab cue={cueData as AudioCueData | VideoCueData | CameraCueData} isAudio={isAudio || isCamera} onSave={save} />
+          <LevelsTab cue={cueData as AudioCueData | VideoCueData | CameraCueData} isAudio={isAudio || isCamera} onSave={save} onSaveNormalization={save} onSourceExported={refreshExportedSource} />
         )}
         {activeTab === "fade" && (isAudio || isVideo || isImage || isCamera || type === "number") && (
           <FadeTab cue={cueData as AudioCueData | VideoCueData | ImageCueData | CameraCueData | NumberCueData} onSave={save} />

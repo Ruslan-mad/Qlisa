@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
@@ -1825,6 +1826,16 @@ fn classify_live_in_place_patch(
                 patch.audio.get_or_insert_with(Default::default).gain_envelope = Some(envelope);
                 has_live_field = true;
             }
+            "normalization" if matches!(cue_type, CueType::Audio | CueType::Video) => {
+                let profile: Option<crate::cue::normalization::NormalizationProfile> =
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| "normalization must be a valid profile or null".to_string())?;
+                if let Some(profile) = profile.as_ref() {
+                    profile.validate().map_err(|error| format!("INVALID_SETTINGS: {error}"))?;
+                }
+                patch.audio.get_or_insert_with(Default::default).normalization = Some(profile);
+                has_live_field = true;
+            }
             "muted" if matches!(cue_type, CueType::Audio | CueType::Video | CueType::Camera) => {
                 patch.audio.get_or_insert_with(Default::default).muted = Some(
                     value.as_bool().ok_or("muted must be a boolean")?,
@@ -1916,6 +1927,7 @@ fn reject_group_rebuild(cue: &dyn Cue, properties: &serde_json::Value) -> Result
 enum LiveAudioField {
     Gain,
     Envelope,
+    Normalization,
     Muted,
     Pan,
     Matrix,
@@ -1928,6 +1940,7 @@ fn should_apply_live_audio_field(
     patch.map_or(true, |patch| match field {
         LiveAudioField::Gain => patch.volume_db.is_some(),
         LiveAudioField::Envelope => patch.gain_envelope.is_some(),
+        LiveAudioField::Normalization => patch.normalization.is_some(),
         LiveAudioField::Muted => patch.muted.is_some(),
         LiveAudioField::Pan => patch.pan.is_some(),
         LiveAudioField::Matrix => patch.level_matrix.is_some(),
@@ -1958,6 +1971,7 @@ fn apply_existing_cue_live_side_effects(
     patch_channels_by_id: &[(Uuid, Vec<u16>)],
     default_patch_id: Option<Uuid>,
     audio_patch: Option<&crate::cue::traits::LiveAudioPatch>,
+    media_project_dir: Option<&std::path::Path>,
 ) {
     if let Some(params) = cue.live_audio_params() {
         let audio_voice = state
@@ -1972,6 +1986,21 @@ fn apply_existing_cue_live_side_effects(
                 .and_then(|value| value.to_rt().ok())
                 .unwrap_or_default();
             let _ = state.audio_engine.set_voice_gain_envelope(audio_voice, envelope);
+        }
+        if should_apply_live_audio_field(audio_patch, LiveAudioField::Normalization) {
+            let serialized = cue.serialize();
+            let profile = serde_json::from_value::<crate::cue::normalization::NormalizationProfile>(
+                serialized["normalization"].clone(),
+            ).ok();
+            let gain = crate::cue::normalization::current_gain(
+                profile.as_ref(),
+                cue.media_file_path(),
+                media_project_dir,
+                serialized.get("start_time_ms").and_then(serde_json::Value::as_u64),
+                serialized.get("end_time_ms").and_then(serde_json::Value::as_u64),
+                serialized.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0),
+            );
+            let _ = state.audio_engine.set_voice_normalization_gain(audio_voice, gain);
         }
         if should_apply_live_audio_field(audio_patch, LiveAudioField::Muted) {
             let _ = state.audio_engine.set_voice_muted(audio_voice, params.muted);
@@ -2011,6 +2040,27 @@ fn apply_existing_cue_live_side_effects(
         if let Some((preview_voices, envelope)) = preview_update {
             for voice_id in preview_voices {
                 let _ = state.audio_engine.set_voice_gain_envelope(voice_id, envelope);
+            }
+        }
+    }
+    if should_apply_live_audio_field(audio_patch, LiveAudioField::Normalization) {
+        if let Some(session) = state.preview_session.lock().ok().and_then(|session| session.clone()) {
+            if session.cue_id == cue.id() && session.transport.is_some() {
+                let serialized = cue.serialize();
+                let profile = serde_json::from_value::<crate::cue::normalization::NormalizationProfile>(
+                    serialized["normalization"].clone(),
+                ).ok();
+                let gain = crate::cue::normalization::current_gain(
+                    profile.as_ref(),
+                    cue.media_file_path(),
+                    media_project_dir,
+                    serialized.get("start_time_ms").and_then(serde_json::Value::as_u64),
+                    serialized.get("end_time_ms").and_then(serde_json::Value::as_u64),
+                    serialized.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0),
+                );
+                for voice_id in session.all_voice_ids() {
+                    let _ = state.audio_engine.set_voice_normalization_gain(*voice_id, gain);
+                }
             }
         }
     }
@@ -2117,11 +2167,42 @@ fn apply_user_action_duration(cue: &mut dyn Cue, duration_ms: Option<u64>) -> Re
 /// live fields keep the existing object; every other persisted type-specific
 /// field is rebuilt eagerly so malformed input rejects the whole transaction
 /// before an undo snapshot is created.
+fn validate_normalization_source_profile(
+    cue: &dyn Cue,
+    properties: &serde_json::Value,
+    project_dir: Option<&Path>,
+) -> Result<(), String> {
+    let Some(raw) = properties.get("normalization") else { return Ok(()) };
+    let Some(profile) = serde_json::from_value::<Option<crate::cue::normalization::NormalizationProfile>>(raw.clone())
+        .map_err(|_| "INVALID_SETTINGS: normalization must be a profile or null".to_string())? else { return Ok(()) };
+    profile.validate().map_err(|error| format!("INVALID_SETTINGS: {error}"))?;
+    if !profile.enabled { return Ok(()) }
+    let mut json = cue.serialize();
+    if let Some(object) = json.as_object_mut() {
+        for key in ["start_time_ms", "end_time_ms", "rate"] {
+            if let Some(value) = properties.get(key) { object.insert(key.to_string(), value.clone()); }
+        }
+    }
+    let path = cue.media_file_path().ok_or("STALE_SOURCE: cue has no media file")?;
+    let resolved_path = if path.is_absolute() { path.to_path_buf() }
+        else { project_dir.map(|dir| dir.join(path)).unwrap_or_else(|| path.to_path_buf()) };
+    let revision = crate::engine::media_cache::media_source_revision(&resolved_path, project_dir)
+        .ok_or("STALE_SOURCE: media file is missing")?;
+    let start_ms = json.get("start_time_ms").and_then(serde_json::Value::as_u64);
+    let end_ms = json.get("end_time_ms").and_then(serde_json::Value::as_u64);
+    let rate = if cue.cue_type() == CueType::Audio { json.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0) } else { 1.0 };
+    if !profile.matches_clip(&revision, start_ms, end_ms, rate) {
+        return Err("STALE_SOURCE: normalization was measured for a different media source, trim, or rate".into());
+    }
+    Ok(())
+}
+
 fn prepare_bulk_update(
     cue: &dyn Cue,
     update: &BulkCueUpdate,
     registry: &crate::cue::registry::CueRegistry,
     is_loading: bool,
+    project_dir: Option<&Path>,
 ) -> Result<PreparedBulkUpdate, String> {
     let properties = update
         .properties
@@ -2130,6 +2211,7 @@ fn prepare_bulk_update(
     if properties.is_empty() {
         return Err("properties must not be empty".to_string());
     }
+    validate_normalization_source_profile(cue, &update.properties, project_dir)?;
 
     let mut common = CommonCuePatch::default();
     // Validate common values even when they are combined with a rebuild field.
@@ -2252,6 +2334,7 @@ pub fn bulk_update_cues(
         .map(|patch| (patch.id, patch.channels.clone()))
         .collect();
     let default_patch_id = ws.default_output_patch_id;
+    let media_project_dir = ws.file_path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     let loading = state.loading_cues.lock().map_err(|e| e.to_string())?;
 
@@ -2263,6 +2346,7 @@ pub fn bulk_update_cues(
             update,
             &registry,
             loading.contains(&id),
+            media_project_dir.as_deref(),
         )?);
     }
     drop(loading);
@@ -2299,6 +2383,7 @@ pub fn bulk_update_cues(
                 &patch_channels_by_id,
                 default_patch_id,
                 audio_patch.as_ref(),
+                media_project_dir.as_deref(),
             );
             continue;
         }
@@ -2615,7 +2700,7 @@ mod bulk_update_tests {
             .map(|update| {
                 let id = update.cue_id.parse::<Uuid>().map_err(|e| e.to_string())?;
                 let cue = list.get_recursive(&id).ok_or("Cue not found")?;
-                prepare_bulk_update(cue, update, registry, false)
+                prepare_bulk_update(cue, update, registry, false, None)
             })
             .collect()
     }
@@ -4494,11 +4579,17 @@ pub fn update_cue(
                 .map(|p| (p.id, p.channels.clone()))
                 .collect();
             let default_patch_id = ws.default_output_patch_id;
+            let media_project_dir = ws.file_path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
 
             let in_place_patch = {
                 let cue_list = ws.active_cue_list().ok_or("No active cue list")?;
                 let cue = cue_list.get_recursive(&id).ok_or("Cue not found")?;
                 validate_presentation_video_mode_update(cue, &properties)?;
+                validate_normalization_source_profile(
+                    cue,
+                    &properties,
+                    media_project_dir.as_deref(),
+                )?;
                 let patch = classify_live_in_place_patch(&properties, cue.cue_type())?;
                 if patch.is_none() {
                     reject_group_rebuild(cue, &properties)?;
@@ -4531,6 +4622,7 @@ pub fn update_cue(
                     &patch_channels_by_id,
                     default_patch_id,
                     audio_patch.as_ref(),
+                    media_project_dir.as_deref(),
                 );
             } else {
                 let new_cue = {
@@ -4631,6 +4723,7 @@ pub fn update_cue(
                     &patch_channels_by_id,
                     default_patch_id,
                     None,
+                    media_project_dir.as_deref(),
                 );
             }
         }
@@ -4789,16 +4882,49 @@ pub struct WaveformData {
     pub rms: Vec<f32>,
     /// Full file duration in seconds (ignoring start/end markers).
     pub file_duration_s: f64,
+    /// True per-channel waveform bounds, in decoded channel order.
+    /// Older cache payloads omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<Vec<WaveformChannelData>>,
+}
+
+/// Signed waveform bounds and level data for one source channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaveformChannelData {
+    /// Lowest signed sample in each bin.
+    pub min: Vec<f32>,
+    /// Highest signed sample in each bin.
+    pub max: Vec<f32>,
+    /// Absolute peak in each bin.
+    pub peaks: Vec<f32>,
+    /// RMS in each bin.
+    pub rms: Vec<f32>,
 }
 
 /// Downsample interleaved samples into per-bin peak + RMS values.
 fn compute_waveform_bins(samples: &[f32], channels: usize, bins: usize) -> (Vec<f32>, Vec<f32>) {
+    let (peaks, rms, _) = compute_waveform_bins_with_channels(samples, channels, bins);
+    (peaks, rms)
+}
+
+/// Compute aggregate and per-channel bins in one pass over decoded samples.
+fn compute_waveform_bins_with_channels(
+    samples: &[f32],
+    channels: usize,
+    bins: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<WaveformChannelData>) {
     let total_frames = samples.len().checked_div(channels.max(1)).unwrap_or(0);
     if bins == 0 || total_frames == 0 {
-        return (vec![], vec![]);
+        return (vec![], vec![], vec![]);
     }
     let mut peaks = Vec::with_capacity(bins);
     let mut rms = Vec::with_capacity(bins);
+    let mut channel_bins = (0..channels).map(|_| WaveformChannelData {
+        min: Vec::with_capacity(bins),
+        max: Vec::with_capacity(bins),
+        peaks: Vec::with_capacity(bins),
+        rms: Vec::with_capacity(bins),
+    }).collect::<Vec<_>>();
     for i in 0..bins {
         let start = (i * total_frames) / bins;
         let end = (((i + 1) * total_frames) / bins)
@@ -4807,6 +4933,10 @@ fn compute_waveform_bins(samples: &[f32], channels: usize, bins: usize) -> (Vec<
         let mut peak = 0.0f32;
         let mut sum_sq = 0.0f64;
         let mut count = 0usize;
+        let mut channel_min = vec![f32::INFINITY; channels];
+        let mut channel_max = vec![f32::NEG_INFINITY; channels];
+        let mut channel_sum_sq = vec![0.0f64; channels];
+        let mut channel_count = vec![0usize; channels];
         for frame in start..end {
             for ch in 0..channels {
                 let v = samples[frame * channels + ch];
@@ -4816,6 +4946,10 @@ fn compute_waveform_bins(samples: &[f32], channels: usize, bins: usize) -> (Vec<
                 }
                 sum_sq += (v as f64) * (v as f64);
                 count += 1;
+                channel_min[ch] = channel_min[ch].min(v);
+                channel_max[ch] = channel_max[ch].max(v);
+                channel_sum_sq[ch] += (v as f64) * (v as f64);
+                channel_count[ch] += 1;
             }
         }
         peaks.push(peak);
@@ -4824,8 +4958,22 @@ fn compute_waveform_bins(samples: &[f32], channels: usize, bins: usize) -> (Vec<
         } else {
             0.0
         });
+        for ch in 0..channels {
+            let min = channel_min[ch];
+            let max = channel_max[ch];
+            let channel_peak = min.abs().max(max.abs());
+            let channel_rms = if channel_count[ch] > 0 {
+                (channel_sum_sq[ch] / channel_count[ch] as f64).sqrt() as f32
+            } else {
+                0.0
+            };
+            channel_bins[ch].min.push(if min.is_finite() { min } else { 0.0 });
+            channel_bins[ch].max.push(if max.is_finite() { max } else { 0.0 });
+            channel_bins[ch].peaks.push(channel_peak);
+            channel_bins[ch].rms.push(channel_rms);
+        }
     }
-    (peaks, rms)
+    (peaks, rms, channel_bins)
 }
 
 /// Return waveform peak data for an audio cue.
@@ -4858,8 +5006,12 @@ pub async fn get_waveform_peaks(
             &path,
             "waveform",
             &params,
-            "waveform-json-v1",
-            |payload| payload == b"NO_AUDIO_TRACK" || serde_json::from_slice::<WaveformData>(payload).is_ok(),
+            "waveform-json-v2",
+            |payload| {
+                payload == b"NO_AUDIO_TRACK"
+                    || serde_json::from_slice::<WaveformData>(payload)
+                        .is_ok_and(|waveform| waveform.channels.is_some())
+            },
             || {
                 let decoded_audio = match crate::cue::media_decode::decode_audio_track_legacy(&path) {
                     Ok(value) => value.map(|(samples, channels, sample_rate)| {
@@ -4876,8 +5028,14 @@ pub async fn get_waveform_peaks(
                 let Some((samples, channels, _sample_rate, file_duration)) = decoded_audio else {
                     return Some(b"NO_AUDIO_TRACK".to_vec());
                 };
-                let (peaks, rms) = compute_waveform_bins(&samples, channels as usize, bins);
-                serde_json::to_vec(&WaveformData { peaks, rms, file_duration_s: file_duration.as_secs_f64() })
+                let (peaks, rms, channel_bins) =
+                    compute_waveform_bins_with_channels(&samples, channels as usize, bins);
+                serde_json::to_vec(&WaveformData {
+                    peaks,
+                    rms,
+                    file_duration_s: file_duration.as_secs_f64(),
+                    channels: Some(channel_bins),
+                })
                     .map_err(|error| generation_error = Some(format!("Could not encode waveform: {error}")))
                     .ok()
             },
@@ -4980,37 +5138,6 @@ pub fn set_live_crosspoint(
         .map_err(|e| e.to_string())
 }
 
-/// Compute the `volume_db` that normalises this audio cue's peak to 0 dBFS.
-///
-/// Reads the already-decoded samples (non-destructively via `Arc::clone`),
-/// finds the absolute peak, and returns `20 × log10(1 / peak)` — the gain
-/// the fader must be set to so the loudest sample plays at exactly 0 dBFS.
-///
-/// Errors if the audio has not been decoded yet or if the file is silent.
-#[tauri::command]
-pub fn get_normalize_db(cue_id: String, state: State<'_, AppState>) -> Result<f64, String> {
-    let id: Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
-
-    let samples = {
-        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
-        let cue_list = ws.active_cue_list().ok_or("No active cue list")?;
-        let cue = cue_list.get_recursive(&id).ok_or("Cue not found")?;
-        cue.extract_decoded_audio()
-            .ok_or("Audio not loaded yet — open the file first")?
-            .0
-        // workspace lock released here
-    };
-
-    let peak: f32 = samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
-
-    if peak < 1e-6 {
-        return Err("File is silent — cannot normalize".into());
-    }
-
-    let normalize_db = (1.0_f64 / peak as f64).log10() * 20.0;
-    Ok(normalize_db.clamp(-60.0, 12.0))
-}
-
 /// Stop `cue` first when it is currently running or paused.
 ///
 /// The file setters replace the cue object wholesale (serialise → rebuild), so
@@ -5039,6 +5166,7 @@ fn set_file_path_resetting_clip(json: &mut serde_json::Value, file_path: &str) {
     let changed = obj.get("file_path").and_then(|v| v.as_str()) != Some(file_path);
     obj.insert("file_path".to_string(), serde_json::json!(file_path));
     if changed {
+        obj.insert("normalization".to_string(), serde_json::Value::Null);
         obj.insert("start_time_ms".to_string(), serde_json::Value::Null);
         obj.insert("end_time_ms".to_string(), serde_json::Value::Null);
         obj.insert(
@@ -5354,6 +5482,7 @@ struct PreviewSource {
     rate: f32,
     loop_count: u32,
     gain_envelope: Option<crate::cue::gain_envelope::GainEnvelope>,
+    normalization_gain: f32,
 }
 
 #[derive(Clone)]
@@ -5443,6 +5572,8 @@ fn build_preview_voice(
         // SAFETY: this preview voice has not been submitted to an audio callback.
         unsafe { voice.set_initial_gain_envelope(rt); }
     }
+    // SAFETY: preview voices are configured before they enter the callback.
+    unsafe { voice.set_initial_normalization_gain(source.normalization_gain); }
     // `fill_buffer` already performs source/output sample-rate conversion, so
     // rate here is only the cue's user-selected rate multiplier.
     voice.inner.set_rate(source.rate.clamp(0.1, 4.0));
@@ -5473,6 +5604,7 @@ fn preview_source_from_parts(
     file_path: Option<std::path::PathBuf>,
     cue_type: CueType,
     json: &serde_json::Value,
+    project_dir: Option<&Path>,
 ) -> Result<PreviewSource, String> {
     let volume_db = json
         .get("volume_db")
@@ -5484,10 +5616,17 @@ fn preview_source_from_parts(
         .unwrap_or(0.0) as f32;
     let trim_start_ms = json.get("start_time_ms").and_then(|value| value.as_u64());
     let trim_end_ms = json.get("end_time_ms").and_then(|value| value.as_u64());
-    let rate = json
+    let rate_f64 = json
         .get("rate")
         .and_then(|value| value.as_f64())
-        .unwrap_or(1.0) as f32;
+        .unwrap_or(1.0);
+    let rate = rate_f64 as f32;
+    let normalization_profile = json.get("normalization").and_then(|value|
+        serde_json::from_value::<crate::cue::normalization::NormalizationProfile>(value.clone()).ok());
+    let normalization_gain = crate::cue::normalization::current_gain(
+        normalization_profile.as_ref(), file_path.as_deref(), project_dir,
+        trim_start_ms, trim_end_ms, if cue_type == CueType::Audio { rate_f64 } else { 1.0 },
+    );
     let (samples, channels, sample_rate) = match decoded {
         Some((samples, channels, sample_rate, _)) => (samples, channels, sample_rate),
         None => {
@@ -5524,11 +5663,12 @@ fn preview_source_from_parts(
         gain_envelope: json.get("gain_envelope")
             .and_then(|raw| serde_json::from_value::<crate::cue::gain_envelope::GainEnvelope>(raw.clone()).ok())
             .filter(|envelope| !envelope.points.is_empty()),
+        normalization_gain,
     })
 }
 
 fn preview_source(cue_id: Uuid, state: &PreviewTaskState) -> Result<PreviewSource, String> {
-    let (decoded, file_path, cue_type, json) = {
+    let (decoded, file_path, cue_type, json, project_dir) = {
         let ws = state.workspace.lock().map_err(|e| e.to_string())?;
         let cue_list = ws.active_cue_list().ok_or("No active cue list")?;
         let cue = cue_list.get_recursive(&cue_id).ok_or("Cue not found")?;
@@ -5538,9 +5678,10 @@ fn preview_source(cue_id: Uuid, state: &PreviewTaskState) -> Result<PreviewSourc
             source_cue.media_file_path().map(|path| path.to_path_buf()),
             source_cue.cue_type(),
             source_cue.serialize(),
+            ws.file_path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf),
         )
     };
-    preview_source_from_parts(decoded, file_path, cue_type, &json)
+    preview_source_from_parts(decoded, file_path, cue_type, &json, project_dir.as_deref())
 }
 
 /// Start supported standalone media through the bounded decoder used by
@@ -5554,7 +5695,7 @@ fn streaming_preview_voice(
     generation: u64,
     state: &PreviewTaskState,
 ) -> Result<Option<(Voice, PreviewTransport)>, String> {
-    let (original_type, decoded, path, cue_type, json) = {
+    let (original_type, decoded, path, cue_type, json, project_dir) = {
         let ws = state.workspace.lock().map_err(|e| e.to_string())?;
         let cue_list = ws.active_cue_list().ok_or("No active cue list")?;
         let cue = cue_list.get_recursive(&cue_id).ok_or("Cue not found")?;
@@ -5566,6 +5707,7 @@ fn streaming_preview_voice(
             target.media_file_path().map(|path| path.to_path_buf()),
             target.cue_type(),
             target.serialize(),
+            ws.file_path.as_deref().and_then(Path::parent).map(Path::to_path_buf),
         )
     };
     if !matches!(original_type, CueType::Audio | CueType::Video)
@@ -5577,6 +5719,14 @@ fn streaming_preview_voice(
     let Some(path) = path else {
         return Err("No media file is assigned to this cue".into());
     };
+    let normalization_profile = json.get("normalization").and_then(|value|
+        serde_json::from_value::<crate::cue::normalization::NormalizationProfile>(value.clone()).ok());
+    let normalization_gain = crate::cue::normalization::current_gain(
+        normalization_profile.as_ref(), Some(&path), project_dir.as_deref(),
+        json.get("start_time_ms").and_then(serde_json::Value::as_u64),
+        json.get("end_time_ms").and_then(serde_json::Value::as_u64),
+        if cue_type == CueType::Audio { json.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0) } else { 1.0 },
+    );
     let info = match crate::cue::media_decode::probe_audio_track(&path) {
         Ok(Some(info)) => info,
         Ok(None) => return Err(format!("{} cue has no audio track", if cue_type == CueType::Video { "Video" } else { "Audio" })),
@@ -5634,6 +5784,8 @@ fn streaming_preview_voice(
         crate::cue::types::db_to_linear(json.get("volume_db").and_then(|value| value.as_f64()).unwrap_or(0.0)) as f32,
         json.get("pan").and_then(|value| value.as_f64()).unwrap_or(0.0) as f32,
     );
+    // SAFETY: preview voice is not yet submitted to the callback.
+    unsafe { voice.set_initial_normalization_gain(normalization_gain); }
     if let Some(envelope) = json.get("gain_envelope")
         .and_then(|raw| serde_json::from_value::<crate::cue::gain_envelope::GainEnvelope>(raw.clone()).ok())
         .filter(|envelope| !envelope.points.is_empty())
@@ -5794,7 +5946,7 @@ fn number_preview_sources(
             number_clock_position: false,
         }]);
     }
-    let (children, master_id, offsets) = {
+    let (children, master_id, offsets, project_dir) = {
         let ws = state.workspace.lock().map_err(|e| e.to_string())?;
         let cue_list = ws.active_cue_list().ok_or("No active cue list")?;
         let cue = cue_list.get_recursive(&cue_id).ok_or("Cue not found")?;
@@ -5830,7 +5982,7 @@ fn number_preview_sources(
                 })
             })
             .collect::<Vec<_>>();
-        (children, master_id, offsets)
+        (children, master_id, offsets, ws.file_path.as_deref().and_then(Path::parent).map(Path::to_path_buf))
     };
 
     let clock_ms = position_ms.unwrap_or(0);
@@ -5841,7 +5993,7 @@ fn number_preview_sources(
         if clock_ms < offset_ms {
             continue;
         }
-        let source = match preview_source_from_parts(decoded, file_path, cue_type.clone(), &json) {
+        let source = match preview_source_from_parts(decoded, file_path, cue_type.clone(), &json, project_dir.as_deref()) {
             Ok(source) => source,
             Err(error) if cue_type == CueType::Video && error.contains("has no audio track") => continue,
             Err(error) => return Err(error),
@@ -7019,7 +7171,7 @@ mod tests {
     use super::{
         apply_default_cue_color, apply_initial_image_black_bars_default,
         apply_new_video_black_bars_default, build_preview_voice, can_reuse_cached_media_metadata,
-        compute_waveform_bins,
+        compute_waveform_bins, compute_waveform_bins_with_channels,
         finish_context_target,
         generated_media_cue_name, index_cue_targets, number_audio_should_be_master,
         apply_new_cue_output_defaults, new_cue_output_ids_for_type,
@@ -7034,7 +7186,7 @@ mod tests {
         targeted_cue_accepts_target, targeted_cue_label,
         targeted_cue_name, target_display_for_cue, update_auto_media_name,
         validate_video_preview_path, NumberPreviewSource, PreviewSession, PreviewSource,
-        PreviewStartResult, catalog_cues, find_workspace_cue,
+        PreviewStartResult, WaveformData, catalog_cues, find_workspace_cue,
         populate_catalog_source_revisions, PatchTable,
     };
     use crate::cue::{
@@ -7841,6 +7993,65 @@ mod tests {
     fn waveform_bins_empty_input() {
         assert_eq!(compute_waveform_bins(&[], 2, 10), (vec![], vec![]));
         assert_eq!(compute_waveform_bins(&[0.5, 0.5], 2, 0), (vec![], vec![]));
+        let (peaks, rms, channels) = compute_waveform_bins_with_channels(&[], 2, 10);
+        assert!(peaks.is_empty() && rms.is_empty() && channels.is_empty());
+        let (peaks, rms, channels) = compute_waveform_bins_with_channels(&[0.5, 0.5], 2, 0);
+        assert!(peaks.is_empty() && rms.is_empty() && channels.is_empty());
+    }
+
+    #[test]
+    fn waveform_bins_preserve_aggregate_and_report_true_stereo_bounds() {
+        // Frames: L/R = (0.8,-0.2), (0.4,-0.6), (-0.1,0.3), (-0.7,0.1).
+        let samples = [0.8, -0.2, 0.4, -0.6, -0.1, 0.3, -0.7, 0.1];
+        let (peaks, rms, channels) = compute_waveform_bins_with_channels(&samples, 2, 2);
+
+        // Keep the original timeline aggregate: peak across both channels and
+        // RMS over all interleaved samples in each bin.
+        assert_eq!(peaks, vec![0.8, 0.7]);
+        assert!((rms[0] - 0.3f32.sqrt()).abs() < 1e-6);
+        assert!((rms[1] - 0.15f32.sqrt()).abs() < 1e-6);
+        assert_eq!(compute_waveform_bins(&samples, 2, 2), (peaks.clone(), rms.clone()));
+
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].min, vec![0.4, -0.7]);
+        assert_eq!(channels[0].max, vec![0.8, -0.1]);
+        assert_eq!(channels[0].peaks, vec![0.8, 0.7]);
+        assert!((channels[0].rms[0] - 0.4f32.sqrt()).abs() < 1e-6);
+        assert!((channels[0].rms[1] - 0.25f32.sqrt()).abs() < 1e-6);
+
+        assert_eq!(channels[1].min, vec![-0.6, 0.1]);
+        assert_eq!(channels[1].max, vec![-0.2, 0.3]);
+        assert_eq!(channels[1].peaks, vec![0.6, 0.3]);
+        assert!((channels[1].rms[0] - 0.2f32.sqrt()).abs() < 1e-6);
+        assert!((channels[1].rms[1] - 0.05f32.sqrt()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn waveform_bins_return_one_real_channel_for_mono() {
+        let samples = [-0.25, 0.5, -0.75, 0.125];
+        let (peaks, rms, channels) = compute_waveform_bins_with_channels(&samples, 1, 2);
+
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].min, vec![-0.25, -0.75]);
+        assert_eq!(channels[0].max, vec![0.5, 0.125]);
+        assert_eq!(channels[0].peaks, vec![0.5, 0.75]);
+        assert_eq!(peaks, vec![0.5, 0.75]);
+        assert!((rms[0] - ((0.25f32 * 0.25 + 0.5 * 0.5) / 2.0).sqrt()).abs() < 1e-6);
+        assert!((rms[1] - ((0.75f32 * 0.75 + 0.125 * 0.125) / 2.0).sqrt()).abs() < 1e-6);
+        assert_eq!(channels[0].rms, rms);
+    }
+
+    #[test]
+    fn old_waveform_json_without_channel_data_stays_optional() {
+        let legacy = serde_json::json!({
+            "peaks": [0.5],
+            "rms": [0.25],
+            "file_duration_s": 1.0
+        });
+        let waveform: WaveformData = serde_json::from_value(legacy).unwrap();
+        assert!(waveform.channels.is_none());
+        assert_eq!(waveform.peaks, vec![0.5]);
+        assert_eq!(waveform.rms, vec![0.25]);
     }
 
     #[test]
@@ -7931,6 +8142,7 @@ mod tests {
             rate: 1.0,
             loop_count: 2,
             gain_envelope: None,
+            normalization_gain: 1.0,
         };
         // Number clock 7.5 s, action starts at 1 s: 6.5 s into a 4 s crop.
         // The second pass is at source 4.5 s (2 s crop start + 2.5 s).
@@ -7953,6 +8165,7 @@ mod tests {
                 rate: 2.0,
                 loop_count: 0,
                 gain_envelope: None,
+                normalization_gain: 1.0,
             },
             offset_ms: 0,
             is_master: true,
@@ -7975,6 +8188,7 @@ mod tests {
                 rate: 2.0,
                 loop_count: 0,
                 gain_envelope: None,
+                normalization_gain: 1.0,
             },
             offset_ms: 500,
             is_master: false,
@@ -8003,6 +8217,7 @@ mod tests {
                 rate: 1.5,
                 loop_count: 0,
                 gain_envelope: Some(curve),
+                normalization_gain: 2.0,
             },
             Some(5_250),
             None,
@@ -8017,6 +8232,8 @@ mod tests {
         // SAFETY: build_preview_voice has not submitted this voice to an RT callback.
         assert_eq!(unsafe { *voice.inner.end_frame.get() }, Some(8_000));
         assert_eq!(voice.inner.rate(), 1.5);
+        assert_eq!(unsafe { (&mut *voice.inner.normalization_gain.get()).next_gain() }, 2.0,
+            "headphone preview must use the same independent normalization factor");
         // The preview uses the same file-time curve as GO, including after a seek.
         assert!((unsafe { (&*voice.inner.gain_envelope.get()).envelope().gain_at_frame(5_250.0, 1_000) } - 0.56666666).abs() < 1e-5);
     }
@@ -8035,6 +8252,7 @@ mod tests {
                 rate: 1.0,
                 loop_count: 0,
                 gain_envelope: None,
+                normalization_gain: 1.0,
             },
             Some(8_000),
             None,

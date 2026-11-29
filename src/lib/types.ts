@@ -247,6 +247,11 @@ export interface CueSummary {
   file_path: string | null;
   /** Runtime revision of the assigned media source, used to invalidate derived previews. */
   media_source_revision?: string;
+  /** Serialized normalization metadata is present on full Number child cues. */
+  normalization?: NormalizationProfile | null;
+  /** Full serialized media cue trim and speed, used to validate child profiles. */
+  start_time_ms?: number | null;
+  end_time_ms?: number | null;
   /** Resolved cue names and numbers for command cue Target cells. */
   target_cues?: CueTargetSummary[];
   /** Stop Cue with no explicit target means all cues. */
@@ -471,6 +476,26 @@ export interface SliceList {
 
 export const EMPTY_SLICES: SliceList = { markers: [], play_counts: [1] };
 
+export type NormalizationMode = "peak" | "lufs";
+export interface NormalizationOptions {
+  mode: NormalizationMode;
+  target_db: number;
+  peak_limit_db: number;
+}
+export interface NormalizationProfile extends NormalizationOptions {
+  enabled: boolean;
+  gain_db: number;
+  measured_peak_db: number;
+  measured_true_peak_db: number;
+  measured_lufs: number | null;
+  source_revision: string;
+  start_time_ms: number | null;
+  end_time_ms: number | null;
+  rate: number;
+  limited: boolean;
+  [key: string]: unknown;
+}
+
 export interface AudioCueData extends CueSummary {
   notes: string;
   volume_db: number;
@@ -489,6 +514,7 @@ export interface AudioCueData extends CueSummary {
   loop_count: number;
   output_patch_id: string | null;
   rate: number;
+  normalization?: NormalizationProfile | null;
   slices: SliceList;
 }
 
@@ -561,6 +587,7 @@ export interface VideoCueData extends CueSummary {
   notes: string;
   volume_db: number;
   muted: boolean;
+  normalization?: NormalizationProfile | null;
   /** Crosspoint levels in dB for the video's audio track. See AudioCueData. */
   level_matrix?: number[][] | null;
   gain_envelope?: GainEnvelopePoint[] | null;
@@ -1083,6 +1110,8 @@ export interface WaveformData {
   peaks: number[];
   /** RMS per bin — the "body" of the sound, drawn inside the peak envelope. */
   rms: number[];
+  /** Optional real source channels. Mono has one item; stereo has two (L, R). */
+  channels?: Array<{ min: number[]; max: number[]; peaks: number[]; rms: number[] }>;
   file_duration_s: number;
 }
 

@@ -252,6 +252,8 @@ pub struct LiveAudioPatch {
     pub pan: Option<f32>,
     pub level_matrix: Option<Option<Vec<Vec<f64>>>>,
     pub gain_envelope: Option<Option<crate::cue::gain_envelope::GainEnvelope>>,
+    /// A normalization-only edit. It must not replay raw gain/fade parameters.
+    pub normalization: Option<Option<crate::cue::normalization::NormalizationProfile>>,
 }
 
 /// Persisted visual settings which the output engine can apply to an existing
@@ -959,6 +961,18 @@ pub trait Cue: Send {
     /// Mutable view of direct child cues.  Returns `None` for non-Group cues.
     fn child_cues_mut(&mut self) -> Option<&mut Vec<Box<dyn Cue>>> {
         None
+    }
+
+    /// Refresh source-relative fingerprints after a project is saved at a new
+    /// location. Containers recurse; Audio and Video cues update their profile.
+    fn rebase_normalization_source_revision(
+        &mut self,
+        _source_project_dir: Option<&std::path::Path>,
+        destination_project_dir: Option<&std::path::Path>,
+    ) {
+        if let Some(children) = self.child_cues_mut() {
+            for child in children { child.rebase_normalization_source_revision(_source_project_dir, destination_project_dir); }
+        }
     }
 
     /// Consume and return all children (for `ungroup`).  Returns `None` for

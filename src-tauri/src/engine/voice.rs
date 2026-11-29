@@ -221,6 +221,53 @@ impl LevelMatrix {
     }
 }
 
+/// Per-voice normalization multiplier transition. The audio callback owns it
+/// after submission, so changes do not touch manual gain or fade state.
+#[derive(Debug, Clone, Copy)]
+pub struct NormalizationGainTransition {
+    current: f32,
+    start: f32,
+    target: f32,
+    elapsed_samples: u32,
+    total_samples: u32,
+}
+
+impl Default for NormalizationGainTransition {
+    fn default() -> Self {
+        Self { current: 1.0, start: 1.0, target: 1.0, elapsed_samples: 0, total_samples: 0 }
+    }
+}
+
+impl NormalizationGainTransition {
+    pub fn set_initial(&mut self, gain: f32) {
+        let gain = if gain.is_finite() { gain.clamp(0.0, 1000.0) } else { 1.0 };
+        *self = Self { current: gain, start: gain, target: gain, elapsed_samples: 0, total_samples: 0 };
+    }
+
+    pub fn retarget(&mut self, gain: f32, transition_samples: u32) {
+        self.start = self.current;
+        self.target = if gain.is_finite() { gain.clamp(0.0, 1000.0) } else { 1.0 };
+        self.elapsed_samples = 0;
+        self.total_samples = transition_samples;
+        if transition_samples == 0 {
+            self.current = self.target;
+            self.start = self.target;
+        }
+    }
+
+    /// Advance once per output frame with no allocation or locking.
+    pub fn next_gain(&mut self) -> f32 {
+        if self.elapsed_samples >= self.total_samples {
+            self.current = self.target;
+            return self.current;
+        }
+        self.elapsed_samples += 1;
+        let t = self.elapsed_samples as f32 / self.total_samples as f32;
+        self.current = self.start + (self.target - self.start) * t;
+        self.current
+    }
+}
+
 // ---------------------------------------------------------------------------
 // VoiceInner — wraps all RT-mutable fields in UnsafeCell / atomics
 // ---------------------------------------------------------------------------
@@ -262,6 +309,8 @@ pub struct VoiceInner {
     /// Source-file gain automation. Initialized before submission and then
     /// replaced only by commands consumed on the audio callback thread.
     pub gain_envelope: UnsafeCell<GainEnvelopeState>,
+    /// Independent static normalization factor. Its transition is callback-owned.
+    pub normalization_gain: UnsafeCell<NormalizationGainTransition>,
     /// Optional end-frame marker.  Written once before voice is submitted.
     pub end_frame: UnsafeCell<Option<u64>>,
     /// Optional slice program (QLab slices).  Written once before the voice is
@@ -510,6 +559,14 @@ impl Voice {
         *self.inner.gain_envelope.get() = GainEnvelopeState::with_envelope(envelope);
     }
 
+    /// Set normalization before this voice enters an audio callback.
+    ///
+    /// # Safety
+    /// Call only before submitting this voice to an audio callback.
+    pub unsafe fn set_initial_normalization_gain(&self, gain: f32) {
+        (&mut *self.inner.normalization_gain.get()).set_initial(gain);
+    }
+
     /// Create a new idle voice from pre-decoded samples.
     pub fn new(
         samples: Arc<Vec<f32>>,
@@ -543,6 +600,7 @@ impl Voice {
                 patch_gain_bits: AtomicU32::new(f32::to_bits(1.0_f32)),
                 fade: UnsafeCell::new(None),
                 gain_envelope: UnsafeCell::new(GainEnvelopeState::default()),
+                normalization_gain: UnsafeCell::new(NormalizationGainTransition::default()),
                 end_frame: UnsafeCell::new(None),
                 slices: UnsafeCell::new(None),
                 devamp_request: AtomicU8::new(DEVAMP_NONE),
@@ -590,6 +648,7 @@ impl Voice {
                 patch_gain_bits: AtomicU32::new(f32::to_bits(1.0_f32)),
                 fade: UnsafeCell::new(None),
                 gain_envelope: UnsafeCell::new(GainEnvelopeState::default()),
+                normalization_gain: UnsafeCell::new(NormalizationGainTransition::default()),
                 end_frame: UnsafeCell::new(None),
                 slices: UnsafeCell::new(None),
                 devamp_request: AtomicU8::new(DEVAMP_NONE),
@@ -636,6 +695,7 @@ impl Voice {
                 patch_gain_bits: AtomicU32::new(f32::to_bits(1.0_f32)),
                 fade: UnsafeCell::new(None),
                 gain_envelope: UnsafeCell::new(GainEnvelopeState::default()),
+                normalization_gain: UnsafeCell::new(NormalizationGainTransition::default()),
                 end_frame: UnsafeCell::new(None),
                 slices: UnsafeCell::new(None),
                 devamp_request: AtomicU8::new(DEVAMP_NONE),
@@ -769,8 +829,19 @@ impl Voice {
 
 #[cfg(test)]
 mod tests {
-    use super::{StreamPlaybackState, Voice, VoiceState};
+    use super::{NormalizationGainTransition, StreamPlaybackState, Voice, VoiceState};
     use std::sync::Arc;
+
+    #[test]
+    fn normalization_live_patch_transitions_in_linear_amplitude() {
+        let mut gain = NormalizationGainTransition::default();
+        gain.retarget(2.0, 4);
+        assert_eq!(gain.next_gain(), 1.25);
+        assert_eq!(gain.next_gain(), 1.5);
+        gain.retarget(1.0, 2);
+        assert_eq!(gain.next_gain(), 1.25);
+        assert_eq!(gain.next_gain(), 1.0);
+    }
 
     #[test]
     fn complete_once_is_idempotent() {

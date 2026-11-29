@@ -35,6 +35,10 @@ export interface NumberTimelineTrack {
   looped?: boolean;
   /** Source media runs at this speed on the Number clock. */
   rate?: number;
+  /** Active, source-matched normalization multiplier for waveform display only. */
+  normalizationMultiplier?: number;
+  normalizationStartMs?: number;
+  normalizationEndMs?: number;
   /** Group headers and nested children are display-only until nested editing is wired. */
   readonly?: boolean;
   /** Child media blocks rendered inside one container row. */
@@ -300,6 +304,9 @@ export function LiveTimeline({
           visualHeight: number,
           waveformTop: number,
           waveformHeight: number,
+          normalizationMultiplier?: number,
+          normalizationStartMs?: number,
+          normalizationEndMs?: number,
         ) => {
           const tiles = media?.tiles;
           const strips = media?.filmstrips?.length
@@ -331,7 +338,11 @@ export function LiveTimeline({
               const sourceMs = mediaSourceMsAtPixel(x, width, mediaStart, mediaEnd, visible.s, visible.e, sourceStart, sourceEnd);
               const fileDurationMs = (media?.waveform?.file_duration_s ?? 0) * 1000;
               const bin = waveformBinAtSourceMs(sourceMs, fileDurationMs, peaks.length);
-              const h = Math.max(1, (peaks[bin] ?? 0) * amp);
+              const inNormalizationRange = normalizationStartMs === undefined
+                || sourceMs >= normalizationStartMs && sourceMs <= (normalizationEndMs ?? Number.POSITIVE_INFINITY);
+              const multiplier = inNormalizationRange ? normalizationMultiplier ?? 1 : 1;
+              const value = Math.min(1, (peaks[bin] ?? 0) * multiplier);
+              const h = value > 0 ? Math.max(1, value * amp) : 0;
               ctx.fillRect(x, mid - h, 1, h * 2);
             }
           }
@@ -367,6 +378,9 @@ export function LiveTimeline({
             visualHeight,
             waveformTop,
             waveformHeight,
+            track.normalizationMultiplier,
+            track.normalizationStartMs,
+            track.normalizationEndMs,
           );
         };
         if (track.looped && track.endMs > track.startMs) {
@@ -404,7 +418,7 @@ export function LiveTimeline({
             const segmentPassDuration = Math.max(1, (segmentSourceEnd - segmentSourceStart) / segmentRate);
             const drawSegmentPass = (passStart: number, passEnd: number) => {
               const sourceRange = sourceRangeForTimelinePass(passStart, passEnd, segmentSourceStart, segmentSourceEnd, segmentRate);
-              drawMedia(segment.media, passStart, passEnd, sourceRange.startMs, sourceRange.endMs, segmentTop, segmentVisualHeight, segmentWaveformTop, segmentWaveformHeight);
+              drawMedia(segment.media, passStart, passEnd, sourceRange.startMs, sourceRange.endMs, segmentTop, segmentVisualHeight, segmentWaveformTop, segmentWaveformHeight, segment.normalizationMultiplier, segment.normalizationStartMs, segment.normalizationEndMs);
             };
             if (segment.looped) {
               for (let passStart = segment.startMs; passStart < segment.endMs; passStart += segmentPassDuration) {

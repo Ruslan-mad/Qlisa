@@ -1380,6 +1380,7 @@ mod tests {
             pan: Some(0.5),
             level_matrix: Some(None),
             gain_envelope: None,
+            normalization: None,
         });
         assert_eq!(cue.volume_db, -3.0);
         assert!(cue.muted);

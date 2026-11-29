@@ -14,6 +14,7 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use uuid::Uuid;
 use crate::cue::gain_envelope::GainEnvelope;
+use crate::cue::normalization::NormalizationProfile;
 
 use crate::engine::output_engine::{ContentRequest, LayerStyle, SurfaceId, VideoGeometry, VoiceId};
 use crate::engine::ring_command::FadeCurve as EngineFadeCurve;
@@ -63,6 +64,8 @@ pub struct VideoCue {
     pub volume_db: f64,
     /// Optional source-file gain automation for the paired audio voice.
     pub gain_envelope: Option<GainEnvelope>,
+    /// Optional source-specific normalization profile for the paired audio voice.
+    pub normalization: Option<NormalizationProfile>,
     pub muted: bool,
     /// Audio fade-in applied to the decoded audio voice.
     pub fade_in: Option<FadeSpec>,
@@ -210,6 +213,7 @@ impl VideoCue {
             file_path: None,
             volume_db: 0.0,
             gain_envelope: None,
+            normalization: None,
             muted: false,
             fade_in: None,
             fade_out: None,
@@ -380,6 +384,16 @@ impl VideoCue {
                 voice.set_initial_gain_envelope(envelope.to_rt().map_err(|error| anyhow!(error))?);
             }
         }
+        let normalization_gain = crate::cue::normalization::current_gain(
+            self.normalization.as_ref(),
+            self.file_path.as_deref(),
+            context.media_project_dir(),
+            self.start_time.map(|time| time.as_millis() as u64),
+            self.end_time.map(|time| time.as_millis() as u64),
+            1.0,
+        );
+        // SAFETY: voice is still paused and has not been submitted for playback.
+        unsafe { voice.set_initial_normalization_gain(normalization_gain); }
         voice.inner.set_muted(self.muted);
         if self.loop_count > 0 || !self.slices.is_empty() {
             if let Some(stream) = &voice.stream {
@@ -1282,6 +1296,23 @@ impl Cue for VideoCue {
         self.file_path.as_deref()
     }
 
+    fn rebase_normalization_source_revision(&mut self, source_project_dir: Option<&std::path::Path>, destination_project_dir: Option<&std::path::Path>) {
+        if let (Some(profile), Some(path)) = (self.normalization.as_mut(), self.file_path.as_deref()) {
+            if let Some(old_revision) = crate::engine::media_cache::media_source_revision(path, source_project_dir) {
+                if profile.validate().is_ok() && profile.matches_clip(
+                    &old_revision,
+                    self.start_time.map(|time| time.as_millis() as u64),
+                    self.end_time.map(|time| time.as_millis() as u64),
+                    1.0,
+                ) {
+                    if let Some(revision) = crate::engine::media_cache::media_source_revision(path, destination_project_dir) {
+                        profile.source_revision = revision;
+                    }
+                }
+            }
+        }
+    }
+
     fn set_runtime_duration(&mut self, duration: Duration) {
         self.cached_duration = Some(duration);
     }
@@ -1350,6 +1381,9 @@ impl Cue for VideoCue {
         if let Some(gain_envelope) = patch.gain_envelope {
             self.gain_envelope = gain_envelope;
         }
+        if let Some(normalization) = patch.normalization {
+            self.normalization = normalization;
+        }
     }
 
     fn visual_geometry(&self) -> Option<VideoGeometry> {
@@ -1407,6 +1441,7 @@ impl Cue for VideoCue {
             "file_path": self.file_path.as_ref().map(|p| p.to_string_lossy().to_string()),
             "volume_db": self.volume_db,
             "gain_envelope": self.gain_envelope,
+            "normalization": self.normalization,
             "muted": self.muted,
             "fade_in_ms": self.fade_in.as_ref().map(|f| f.duration_ms),
             "fade_in_curve": self.fade_in.as_ref().map(|f| f.curve),
@@ -1500,6 +1535,14 @@ impl CueFactory for VideoCueFactory {
                     .map_err(|error| anyhow!("Invalid gain_envelope: {error}"))?;
                 envelope.validate().map_err(|error| anyhow!("Invalid gain_envelope: {error}"))?;
                 cue.gain_envelope = (!envelope.points.is_empty()).then_some(envelope);
+            }
+        }
+        if let Some(raw) = value.get("normalization") {
+            if !raw.is_null() {
+                let profile = serde_json::from_value::<NormalizationProfile>(raw.clone())
+                    .map_err(|error| anyhow!("Invalid normalization profile: {error}"))?;
+                profile.validate().map_err(|error| anyhow!("Invalid normalization profile: {error}"))?;
+                cue.normalization = Some(profile);
             }
         }
         cue.muted = value.get("muted").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1850,6 +1893,20 @@ mod tests {
         let legacy = VideoCueFactory.from_json(serde_json::json!({ "type": "video" })).unwrap();
         assert!(legacy.serialize()["gain_envelope"].is_null());
         assert_eq!(crate::cue::gain_envelope::GainEnvelopeRt::default().gain_at_ms(500.0), 1.0);
+    }
+
+    #[test]
+    fn normalization_profile_roundtrips_and_legacy_video_stays_unity() {
+        let profile = serde_json::json!({
+            "enabled": true, "mode": "peak", "target_db": -1.0, "peak_limit_db": -1.0,
+            "gain_db": 5.0, "measured_peak_db": -6.0, "measured_true_peak_db": -5.8,
+            "measured_lufs": null, "source_revision": "rev1", "start_time_ms": 100,
+            "end_time_ms": 900, "rate": 1.0, "limited": false
+        });
+        let cue = VideoCueFactory.from_json(serde_json::json!({"type":"video", "normalization":profile})).unwrap();
+        assert_eq!(cue.serialize()["normalization"]["gain_db"], 5.0);
+        let legacy = VideoCueFactory.from_json(serde_json::json!({"type":"video"})).unwrap();
+        assert!(legacy.serialize()["normalization"].is_null());
     }
 
     #[test]

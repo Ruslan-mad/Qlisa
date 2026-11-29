@@ -225,6 +225,14 @@ describe("numberTimelineModel", () => {
     const trimmed = changed({ children: [{ end_time_ms: 3000 }] });
     expect(numberMediaSourceSignature(trimmed.children)).toBe(source);
     expect(numberMediaLayoutSignature(trimmed)).not.toBe(layout);
+    const activeProfile = {
+      enabled: true, mode: "peak", target_db: -1, peak_limit_db: -1, gain_db: 4,
+      measured_peak_db: -5, measured_true_peak_db: -4, measured_lufs: null,
+      source_revision: "v1", start_time_ms: 0, end_time_ms: 4000, rate: 1, limited: false,
+    };
+    const normalized = { ...cue, children: [{ ...cue.children[0], normalization: activeProfile }] };
+    expect(numberMediaSourceSignature(normalized.children)).toBe(source);
+    expect(numberMediaLayoutSignature(normalized)).not.toBe(layout);
     expect(numberMediaLayoutSignature({ ...cue, number_action_offsets_ms: { child: 200 } })).not.toBe(layout);
 
     const groupCue = { ...cue, children: [{ ...cue.children[0], cue_type: "group", group_mode: "simultaneous" }] };
@@ -412,6 +420,9 @@ describe("numberTimelineModel", () => {
     expect(first.peaks).toEqual([0.1, 0.2]);
     expect(afterTrim.peaks).toEqual([0.3, 0.4]);
     expect(afterTrim.file_duration_s).toBe(2);
+    const normalized = composeGroupWaveform(makeGroup(0, 2_000), assets, 2, { a: 0.5 })!;
+    expect(normalized.peaks).toEqual([0.05, 0.1]);
+    expect(assets.a.peaks).toEqual([0.1, 0.2, 0.3, 0.4]);
   });
 
   it("repeats a trimmed Number action across the Number duration using only its source span", () => {

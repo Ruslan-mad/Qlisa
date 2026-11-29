@@ -60,6 +60,8 @@ import type {
   VideoCueData,
   NumberCueData,
   WaveformData,
+  NormalizationOptions,
+  NormalizationProfile,
   WorkspaceInfo,
   WorkspaceCueCatalogList,
   WorkspaceSnapshot,
@@ -260,8 +262,21 @@ export const setVideoFile = (cueId: CueId, filePath: string) =>
   invoke<void>("set_video_file", { cueId, filePath });
 export const getWaveformPeaks = (cueId: CueId, bins: number) =>
   invoke<WaveformData>("get_waveform_peaks", { cueId, bins });
-export const getNormalizeDb = (cueId: CueId) =>
-  invoke<number>("get_normalize_db", { cueId });
+export const analyzeAudioNormalization = (cueId: CueId, options: NormalizationOptions, requestId: string) =>
+  invoke<NormalizationProfile>("analyze_audio_normalization", { cueId, options, requestId });
+export const cancelAudioNormalization = (requestId: string) =>
+  invoke<void>("cancel_audio_normalization", { requestId });
+export type NormalizationExportScope = "whole" | "trimmed";
+export interface NormalizationExportResult {
+  outputPath: string;
+  replacedSource: boolean;
+  gainDb: number;
+  measuredLufs: number | null;
+  limited: boolean;
+  updatedCueIds: CueId[];
+}
+export const exportAudioNormalization = (cueId: CueId, options: NormalizationOptions, scope: NormalizationExportScope, destinationPath: string | null, allowOverwrite: boolean, requestId: string) =>
+  invoke<NormalizationExportResult>("export_audio_normalization", { cueId, options, scope, destinationPath, allowOverwrite, requestId });
 export const getMediaThumbnail = (path: string, seekInto: boolean) =>
   invoke<string>("get_media_thumbnail", { path, seekInto });
 

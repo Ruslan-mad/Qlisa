@@ -256,6 +256,7 @@ fn make_context(
     fixture_groups: Vec<crate::engine::fixture::FixtureGroup>,
     input_patches: Vec<crate::engine::audio_input::InputPatch>,
     audio_buffer_size: u32,
+    media_project_dir: Option<std::path::PathBuf>,
 ) -> CueContext {
     let (tx, _rx) = crossbeam_channel::unbounded::<CueEvent>();
     CueContext::new(
@@ -272,7 +273,7 @@ fn make_context(
         fixture_groups,
         input_patches,
         audio_buffer_size,
-    )
+    ).with_media_project_dir(media_project_dir)
 }
 
 /// OSC progress values for one cue: `(progress 0..1, elapsed s, remaining s,
@@ -992,6 +993,7 @@ fn tick(
     let ws_fixture_groups = ws.fixture_groups.clone();
     let ws_input_patches = ws.input_patches.clone();
     let ws_buffer_size = ws.preferences.audio.audio_buffer_size;
+    let ws_media_project_dir = ws.file_path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf);
     let active_list_id = ws.active_cue_list_id;
 
     if ws.cue_lists.is_empty() {
@@ -1011,6 +1013,7 @@ fn tick(
         ws_fixture_groups.clone(),
         ws_input_patches.clone(),
         ws_buffer_size,
+        ws_media_project_dir.clone(),
     );
 
     // ------------------------------------------------------------------
@@ -1514,6 +1517,7 @@ fn tick(
                 ws_fixture_groups.clone(),
                 ws_input_patches.clone(),
                 ws_buffer_size,
+                ws_media_project_dir.clone(),
             );
             let mut transport = Transport::new(context);
             if let Ok(result) = transport.continue_from_source_in_workspace(&mut ws.cue_lists, list_index, source_id, token) {
@@ -1543,6 +1547,7 @@ fn tick(
                 ws_fixture_groups.clone(),
                 ws_input_patches.clone(),
                 ws_buffer_size,
+                ws_media_project_dir.clone(),
             );
             let mut transport = Transport::new(context);
             if let Ok(result) = transport.go_by_id_in_workspace(&mut ws.cue_lists, cue_id) {

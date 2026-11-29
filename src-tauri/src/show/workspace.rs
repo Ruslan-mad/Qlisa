@@ -113,6 +113,44 @@ fn remap_paths(value: &mut serde_json::Value, path_map: &HashMap<PathBuf, String
     }
 }
 
+/// Rebase normalization fingerprints only for media copied into a collected
+/// project. Profiles for missing or external media keep their source identity.
+fn rebase_normalization_revisions(
+    value: &mut serde_json::Value,
+    source_base: Option<&Path>,
+    destination_base: &Path,
+    path_map: Option<&HashMap<PathBuf, String>>,
+) {
+    match value {
+        serde_json::Value::Array(items) => for item in items { rebase_normalization_revisions(item, source_base, destination_base, path_map); },
+        serde_json::Value::Object(object) => {
+            let raw_path = object.get("file_path").and_then(serde_json::Value::as_str).map(PathBuf::from);
+            if let (Some(path), Some(profile)) = (raw_path, object.get_mut("normalization").and_then(serde_json::Value::as_object_mut)) {
+                let source_path = if path.is_absolute() { path } else { source_base.map(|base| base.join(&path)).unwrap_or(path) };
+                let start_ms = profile.get("start_time_ms").and_then(serde_json::Value::as_u64);
+                let end_ms = profile.get("end_time_ms").and_then(serde_json::Value::as_u64);
+                let rate = profile.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0);
+                let parsed = serde_json::from_value::<crate::cue::normalization::NormalizationProfile>(serde_json::Value::Object(profile.clone())).ok();
+                let old_revision = crate::engine::media_cache::media_source_revision(&source_path, source_base);
+                let valid_old = parsed.as_ref().zip(old_revision.as_deref()).is_some_and(|(profile, revision)| {
+                    profile.validate().is_ok() && profile.matches_clip(revision, start_ms, end_ms, rate)
+                });
+                if valid_old {
+                    let destination_path = path_map.and_then(|map| map.get(&source_path))
+                        .map(|relative| destination_base.join(relative)).unwrap_or_else(|| source_path.clone());
+                    if let Some(revision) = crate::engine::media_cache::media_source_revision(&destination_path, Some(destination_base)) {
+                        profile.insert("source_revision".into(), serde_json::Value::String(revision));
+                    }
+                }
+            }
+            if let Some(children) = object.get_mut("children") {
+                rebase_normalization_revisions(children, source_base, destination_base, path_map);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Count how many cues a `cues` JSON array *intends* to contain, descending
 /// recursively into group `children`.  Each array element is one intended cue.
 fn count_intended_cues(cues: Option<&serde_json::Value>) -> usize {
@@ -433,6 +471,12 @@ impl Workspace {
         if let Some(base_dir) = base {
             for cl in &mut cue_lists_json {
                 if let Some(cues) = cl.get_mut("cues") {
+                    rebase_normalization_revisions(
+                        cues,
+                        self.file_path.as_deref().and_then(Path::parent),
+                        base_dir,
+                        None,
+                    );
                     relativize_paths(cues, base_dir);
                 }
             }
@@ -500,6 +544,13 @@ impl Workspace {
         // reflects the saved file immediately.
         if let Some(stem) = target.file_stem().and_then(|s| s.to_str()) {
             self.metadata.name = stem.to_string();
+        }
+        let old_project_dir = self.file_path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        let new_project_dir = target.parent().map(Path::to_path_buf);
+        for cue_list in &mut self.cue_lists {
+            for cue in &mut cue_list.cues {
+                cue.rebase_normalization_source_revision(old_project_dir.as_deref(), new_project_dir.as_deref());
+            }
         }
         self.file_path = Some(target);
         self.is_modified = false;
@@ -622,6 +673,14 @@ impl Workspace {
 
         for cl in &mut cue_lists_json {
             if let Some(cues) = cl.get_mut("cues") {
+                if let Some(base_dir) = base {
+                    rebase_normalization_revisions(
+                        cues,
+                        self.file_path.as_deref().and_then(Path::parent),
+                        base_dir,
+                        Some(path_map),
+                    );
+                }
                 remap_paths(cues, path_map);
                 if let Some(base_dir) = base {
                     relativize_paths(cues, base_dir);
@@ -804,7 +863,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cue::registry::CueRegistry;
+    use crate::cue::{audio_cue::{AudioCue, AudioCueFactory}, normalization::{NormalizationMode, NormalizationProfile}, registry::CueRegistry, types::CueType};
     use crate::engine::device_manager::OutputPatchKind;
     use crate::engine::network_io::{NdiQuality, SrtMode};
     use crate::preferences::{OutputDestination, OutputSinkKind};
@@ -813,6 +872,85 @@ mod tests {
         let path = std::env::temp_dir().join(format!("qlisa-{label}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&path).expect("create test directory");
         path
+    }
+
+    fn normalization_profile(source_revision: String) -> NormalizationProfile {
+        NormalizationProfile {
+            enabled: true,
+            mode: NormalizationMode::Peak,
+            target_db: -1.0,
+            peak_limit_db: -1.0,
+            gain_db: 5.0,
+            measured_peak_db: -6.0,
+            measured_true_peak_db: -5.8,
+            measured_lufs: None,
+            source_revision,
+            start_time_ms: None,
+            end_time_ms: None,
+            rate: 1.0,
+            limited: false,
+        }
+    }
+
+    fn audio_registry() -> CueRegistry {
+        let mut registry = CueRegistry::new();
+        registry.register(CueType::Audio, Box::new(AudioCueFactory));
+        registry
+    }
+
+    #[test]
+    fn save_as_and_collect_rebase_valid_profiles_but_keep_stale_profiles_stale() {
+        let root = test_dir("normalization-rebase");
+        let source_dir = root.join("source");
+        let destination_dir = root.join("save-as");
+        let collected_dir = root.join("collected");
+        std::fs::create_dir_all(source_dir.join("audio")).unwrap();
+        std::fs::create_dir_all(&destination_dir).unwrap();
+        let media = source_dir.join("audio/voice.wav");
+        std::fs::write(&media, b"stable source revision").unwrap();
+        let source_revision = crate::engine::media_cache::media_source_revision(&media, Some(&source_dir)).unwrap();
+
+        let mut valid = AudioCue::new();
+        valid.file_path = Some(media.clone());
+        valid.normalization = Some(normalization_profile(source_revision));
+        let valid_id = valid.id();
+        let mut stale = AudioCue::new();
+        stale.file_path = Some(media.clone());
+        stale.normalization = Some(normalization_profile("intentionally-stale".into()));
+        let stale_id = stale.id();
+        let mut workspace = Workspace::new("Normalization SaveAs");
+        workspace.file_path = Some(source_dir.join("show.qlisa"));
+        workspace.cue_lists[0].cues = vec![Box::new(valid), Box::new(stale)];
+
+        let save_as = destination_dir.join("show-copy.qlisa");
+        workspace.save(Some(save_as.clone())).unwrap();
+        let saved = workspace.cue_lists[0].get_recursive(&valid_id).unwrap();
+        let saved_valid: NormalizationProfile = serde_json::from_value(saved.serialize()["normalization"].clone()).unwrap();
+        let destination_revision = crate::engine::media_cache::media_source_revision(&media, Some(&destination_dir)).unwrap();
+        assert_eq!(saved_valid.source_revision, destination_revision, "Save As must update in-memory profile revision");
+        let saved_stale: NormalizationProfile = serde_json::from_value(workspace.cue_lists[0].get_recursive(&stale_id).unwrap().serialize()["normalization"].clone()).unwrap();
+        assert_eq!(saved_stale.source_revision, "intentionally-stale", "Save As must not revive a stale profile");
+
+        let registry = audio_registry();
+        let reopened = Workspace::load(save_as, &registry).unwrap();
+        let reopened_valid = reopened.cue_lists[0].get_recursive(&valid_id).unwrap();
+        let valid_profile: NormalizationProfile = serde_json::from_value(reopened_valid.serialize()["normalization"].clone()).unwrap();
+        assert!(valid_profile.matches_clip(&destination_revision, None, None, 1.0));
+        let reopened_stale: NormalizationProfile = serde_json::from_value(reopened.cue_lists[0].get_recursive(&stale_id).unwrap().serialize()["normalization"].clone()).unwrap();
+        assert_eq!(reopened_stale.source_revision, "intentionally-stale");
+
+        let report = reopened.collect_and_save(&collected_dir).unwrap();
+        let collected_path = PathBuf::from(report.workspace_path);
+        let collected_base = collected_path.parent().unwrap().to_path_buf();
+        let collected = Workspace::load(collected_path, &registry).unwrap();
+        let collected_valid = collected.cue_lists[0].get_recursive(&valid_id).unwrap();
+        let valid_profile: NormalizationProfile = serde_json::from_value(collected_valid.serialize()["normalization"].clone()).unwrap();
+        let collected_media = collected_valid.media_file_path().unwrap();
+        let collected_revision = crate::engine::media_cache::media_source_revision(collected_media, Some(&collected_base)).unwrap();
+        assert!(valid_profile.matches_clip(&collected_revision, None, None, 1.0), "Collect must preserve a valid profile for the copied media");
+        let collected_stale: NormalizationProfile = serde_json::from_value(collected.cue_lists[0].get_recursive(&stale_id).unwrap().serialize()["normalization"].clone()).unwrap();
+        assert_eq!(collected_stale.source_revision, "intentionally-stale", "Collect must not revive a stale profile");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

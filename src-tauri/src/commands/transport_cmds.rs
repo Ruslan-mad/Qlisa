@@ -41,7 +41,7 @@ pub struct GoResult {
 /// stop paths, which only need the engines and `stop_fade_ms`.
 pub(crate) fn make_context(state: &AppState, stop_fade_ms: u32) -> CueContext {
     let (tx, _rx) = crossbeam_channel::unbounded::<CueEvent>();
-    let (patches, default_patch_id, output_screen, osc_patches, fixtures, groups, input_patches, audio_buffer_size) = state
+    let (patches, default_patch_id, output_screen, osc_patches, fixtures, groups, input_patches, audio_buffer_size, media_project_dir) = state
         .workspace
         .try_lock()
         .map(|ws| (
@@ -53,8 +53,9 @@ pub(crate) fn make_context(state: &AppState, stop_fade_ms: u32) -> CueContext {
             ws.fixture_groups.clone(),
             ws.input_patches.clone(),
             ws.preferences.audio.audio_buffer_size,
+            ws.file_path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf),
         ))
-        .unwrap_or_else(|_| (Vec::new(), None, None, Vec::new(), Vec::new(), Vec::new(), Vec::new(), 256));
+        .unwrap_or_else(|_| (Vec::new(), None, None, Vec::new(), Vec::new(), Vec::new(), Vec::new(), 256, None));
     CueContext::new(
         state.audio_engine.clone(),
         state.output_engine.clone(),
@@ -69,7 +70,7 @@ pub(crate) fn make_context(state: &AppState, stop_fade_ms: u32) -> CueContext {
         groups,
         input_patches,
         audio_buffer_size,
-    )
+    ).with_media_project_dir(media_project_dir)
 }
 
 /// Build a CueContext from a workspace that the caller already locked.
@@ -95,7 +96,7 @@ pub(crate) fn make_context_from_workspace(
         ws.fixture_groups.clone(),
         ws.input_patches.clone(),
         ws.preferences.audio.audio_buffer_size,
-    )
+    ).with_media_project_dir(ws.file_path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf))
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +160,7 @@ pub fn go(state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<Go
         ws.fixture_groups.clone(),
         ws.input_patches.clone(),
         ws.preferences.audio.audio_buffer_size,
-    );
+    ).with_media_project_dir(ws.file_path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf));
     let mut transport = Transport::new(context);
 
     let active_list_id = ws.active_cue_list_id;

@@ -2045,6 +2045,13 @@ impl AudioEngine {
         self.broadcast_command(AudioCommand::SetGain { voice_id, gain })
     }
 
+    /// Live-apply a per-media normalization factor without changing the raw
+    /// voice gain used by manual controls and Fade Cues.
+    pub fn set_voice_normalization_gain(&self, voice_id: VoiceId, gain: f32) -> Result<()> {
+        let transition_samples = (self.sample_rate().max(1) * 5 / 1000).max(1);
+        self.broadcast_command(AudioCommand::SetNormalizationGain { voice_id, gain, transition_samples })
+    }
+
     /// Replace a voice's source-time automation without replacing the voice.
     /// The RT callback crossfades to the new curve over about 5 ms.
     pub fn set_voice_gain_envelope(
@@ -2976,6 +2983,12 @@ fn fill_buffer_with_meter(
                 break;
             }
 
+            // This factor remains independent from raw gain, automation,
+            // routing, and fade state.
+            let normalization_gain = unsafe {
+                (&mut *voice.inner.normalization_gain.get()).next_gain()
+            };
+
             // --- Boundary / loop check ----------------------------------------
             let int_pos = frame_pos_f as u64;
             if let Some(prog) = unsafe { &mut *slices_ptr } {
@@ -3090,8 +3103,8 @@ fn fill_buffer_with_meter(
             // pan/cue gain, patch fader and fade are artistic levels; ASIO
             // offset, physical out_l/out_r and LevelMatrix are device routing.
             // There is no unique stereo inverse for a physical matrix.
-            let program_l = sample_l * gain_l * envelope_gain * fade_gain;
-            let program_r = sample_r * gain_r * envelope_gain * fade_gain;
+            let program_l = sample_l * gain_l * normalization_gain * envelope_gain * fade_gain;
+            let program_r = sample_r * gain_r * normalization_gain * envelope_gain * fade_gain;
             if capture_program && !voice.preview_only {
                 program_stereo[frame * 2] += program_l;
                 program_stereo[frame * 2 + 1] += program_r;
@@ -3103,7 +3116,7 @@ fn fill_buffer_with_meter(
             if let Some(matrix) = unsafe { &*matrix_ptr } {
                 // Crosspoint routing replaces pan and the out_l/out_r pair —
                 // those are this same mix, restricted to two channels.
-                let level = matrix_gain * envelope_gain * fade_gain;
+                let level = matrix_gain * normalization_gain * envelope_gain * fade_gain;
                 for out in 0..matrix.width.min(channels) {
                     let mixed =
                         (sample_l * matrix.gains[0][out] + sample_r * matrix.gains[1][out]) * level;
@@ -3364,6 +3377,10 @@ fn mix_stream_with_meter(
         } else { 1.0 };
         if voice.voice_state() == VoiceState::Stopped { break; }
 
+        let normalization_gain = unsafe {
+            (&mut *voice.inner.normalization_gain.get()).next_gain()
+        };
+
         if let Some(program) = unsafe { &mut *voice.inner.slices.get() } {
             let segment = program.segments[program.current];
             if frame_pos >= segment.end_frame {
@@ -3493,14 +3510,14 @@ fn mix_stream_with_meter(
             frame_pos = frame_pos.saturating_add(1);
         }
         let out_base = frame * channels;
-        let program_l = sample[0] * gain_l * envelope_gain * fade_gain;
-        let program_r = sample[1] * gain_r * envelope_gain * fade_gain;
+        let program_l = sample[0] * gain_l * normalization_gain * envelope_gain * fade_gain;
+        let program_r = sample[1] * gain_r * normalization_gain * envelope_gain * fade_gain;
         if let Some(program) = program_stereo.as_deref_mut() {
             program[frame * 2] += program_l;
             program[frame * 2 + 1] += program_r;
         }
         if let Some(matrix) = unsafe { &*matrix_ptr } {
-            let level = matrix_gain * envelope_gain * fade_gain;
+            let level = matrix_gain * normalization_gain * envelope_gain * fade_gain;
             for out in 0..matrix.width.min(channels) {
                 let mixed = (sample[0] * matrix.gains[0][out] + sample[1] * matrix.gains[1][out]) * level;
                 add_routed_sample(output, meter_output, out_base + out, mixed);
@@ -3900,6 +3917,13 @@ fn apply_command(
         AudioCommand::SetGain { voice_id, gain } => {
             if let Some(v) = voices.iter().find(|v| v.id == voice_id) {
                 v.inner.set_gain(gain);
+            }
+        }
+        AudioCommand::SetNormalizationGain { voice_id, gain, transition_samples } => {
+            if let Some(v) = voices.iter().find(|v| v.id == voice_id) {
+                // SAFETY: normalization transitions are owned by this callback
+                // after voice submission, just like fade and envelope state.
+                unsafe { (&mut *v.inner.normalization_gain.get()).retarget(gain, transition_samples); }
             }
         }
         AudioCommand::SetGainEnvelope { voice_id, envelope, transition_samples } => {
@@ -4897,6 +4921,59 @@ mod tests {
         stream.set_playing();
         let stream_output = render_voice_frames(stream, 2, 48_000, None);
         assert_eq!(stream_output, vec![0.5_f32; 4], "stream path must apply the full 2x envelope gain");
+    }
+
+    #[test]
+    fn normalization_factor_applies_once_to_pcm_stream_and_matrix_output() {
+        use crate::cue::media_decode::StreamingAudioSource;
+        use crate::engine::voice::LevelMatrix;
+
+        let pcm = Arc::new(Voice::new(Arc::new(vec![0.25_f32; 8]), 2, 48_000, 1.0, 0.0));
+        unsafe { pcm.set_initial_normalization_gain(2.0); }
+        pcm.set_playing();
+        assert_eq!(render_voice_frames(pcm, 2, 48_000, None), vec![0.5_f32; 4]);
+
+        let source = StreamingAudioSource::test_from_pcm(&[[0.25_f32, 0.25_f32]; 8], true, true);
+        let stream = Arc::new(Voice::new_stream(Arc::clone(&source), 1.0, 0.0));
+        unsafe { stream.set_initial_normalization_gain(2.0); }
+        stream.set_playing();
+        assert_eq!(render_voice_frames(stream, 2, 48_000, None), vec![0.5_f32; 4]);
+
+        let matrix_voice = Arc::new(Voice::new(Arc::new(vec![0.25_f32; 8]), 2, 48_000, 1.0, 0.0));
+        unsafe {
+            matrix_voice.set_initial_normalization_gain(2.0);
+            *matrix_voice.inner.level_matrix.get() = LevelMatrix::new(&[vec![1.0], vec![0.0]]);
+        }
+        matrix_voice.set_playing();
+        assert_eq!(render_voice_frames(matrix_voice, 2, 48_000, None), vec![0.5, 0.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn normalization_live_patch_preserves_raw_gain_fade_and_envelope() {
+        use crate::cue::gain_envelope::{GainEnvelope, GainEnvelopePoint};
+        use crate::engine::ring_command::FadeCurve;
+        use crate::engine::voice::{FadeDirection, FadeState};
+
+        let envelope = GainEnvelope { points: vec![GainEnvelopePoint { time_ms: 0, gain: 2.0 }] }.to_rt().unwrap();
+        let voice = Arc::new(Voice::new(Arc::new(vec![0.25_f32; 4_000]), 2, 48_000, 0.5, 0.0));
+        unsafe {
+            voice.set_initial_gain_envelope(envelope);
+            *voice.inner.fade.get() = Some(FadeState { direction: FadeDirection::Out, total_samples: 480, elapsed_samples: 0, curve: FadeCurve::Linear });
+        }
+        voice.set_playing();
+        let id = voice.id;
+        let output = render_voice_frames(Arc::clone(&voice), 240, 48_000, Some(AudioCommand::SetNormalizationGain {
+            voice_id: id, gain: 2.0, transition_samples: 240,
+        }));
+        let left: Vec<f32> = output.chunks_exact(2).map(|frame| frame[0]).collect();
+        assert!(left[100] > left[0] && left[239] < left[100], "normalization transition must remain smooth under the fade");
+        assert_eq!(voice.inner.gain(), 0.5, "normalization must not rewrite manual/FadeCue gain");
+        // SAFETY: test mixer has completed synchronously.
+        let fade = unsafe { (&*voice.inner.fade.get()).as_ref().unwrap() };
+        assert_eq!(fade.elapsed_samples, 240, "the existing fade clock must continue unchanged");
+        let envelope_now = unsafe { (&*voice.inner.gain_envelope.get()).envelope().gain_at_ms(0.0) };
+        assert_eq!(envelope_now, 2.0, "normalization patch must not replace the authored envelope");
+        assert_eq!(unsafe { (&mut *voice.inner.normalization_gain.get()).next_gain() }, 2.0);
     }
 
     #[test]
