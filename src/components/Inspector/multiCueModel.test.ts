@@ -3,6 +3,10 @@ import type { CueSummary, VideoGeometry } from "../../lib/types";
 import { displayedOutputIds } from "./OutputSelector";
 import {
   buildBulkCueUpdates,
+  buildColorCorrectionPatch,
+  buildCrossfadePatch,
+  getCrossfadeState,
+  getMultiColorCorrection,
   buildMultiCueFitUpdates,
   buildQuickCuePatch,
   getCueBooleanState,
@@ -110,23 +114,49 @@ describe("multi-cue Inspector model", () => {
 
   it("enables shared tabs only when every selected cue supports that property family", () => {
     expect(getMultiCueCapabilities(["audio", "video"])).toEqual({
-      levels: true, audioFade: true, visualFade: false, visual: false, outputs: false,
+      levels: true, audioFade: true, visualFade: false, visualEffects: false, visual: false, outputs: false,
     });
     expect(getMultiCueCapabilities(["video", "image", "camera"])).toEqual({
-      levels: false, audioFade: false, visualFade: true, visual: true, outputs: true,
+      levels: false, audioFade: false, visualFade: true, visualEffects: false, visual: true, outputs: true,
     });
     expect(getMultiCueCapabilities(["video"])).toEqual({
-      levels: true, audioFade: true, visualFade: true, visual: true, outputs: true,
+      levels: true, audioFade: true, visualFade: true, visualEffects: true, visual: true, outputs: true,
     });
     expect(getMultiCueCapabilities(["video", "text"])).toEqual({
-      levels: false, audioFade: false, visualFade: false, visual: false, outputs: true,
+      levels: false, audioFade: false, visualFade: false, visualEffects: false, visual: false, outputs: true,
     });
     expect(getMultiCueCapabilities(["audio", "image"])).toEqual({
-      levels: false, audioFade: false, visualFade: false, visual: false, outputs: false,
+      levels: false, audioFade: false, visualFade: false, visualEffects: false, visual: false, outputs: false,
     });
     expect(getMultiCueCapabilities([])).toEqual({
-      levels: false, audioFade: false, visualFade: false, visual: false, outputs: false,
+      levels: false, audioFade: false, visualFade: false, visualEffects: false, visual: false, outputs: false,
     });
+  });
+
+  it("supports visual effects for a Video and Image selection and clears crossfade with zero", () => {
+    const video = cue("video", "video", { crossfade_in_ms: 500, crossfade_out_ms: 800 });
+    const image = cue("image", "image", { crossfade_in_ms: 0, crossfade_out_ms: 1000 });
+    expect(getMultiCueCapabilities(["video", "image"]).visualEffects).toBe(true);
+    expect(getCrossfadeState([video, image], "crossfade_in_ms")).toEqual({ kind: "mixed" });
+    expect(getCrossfadeState([image, cue("old", "image")], "crossfade_in_ms")).toEqual({ kind: "uniform", value: null });
+    expect([video, image].map((item) => buildCrossfadePatch(item, { crossfade_in_ms: 0 }))).toEqual([
+      { crossfade_in_ms: null }, { crossfade_in_ms: null },
+    ]);
+    expect(buildCrossfadePatch(cue("camera", "camera"), { crossfade_in_ms: 200 })).toEqual({});
+  });
+
+  it("edits one color adjustment and preserves each cue's other settings", () => {
+    const video = cue("v", "video", { layer_style: { layer: 3, black_bars: true, opacity: 0.6, color_correction: { enabled: true, brightness: 30, saturation: -50 } } });
+    const image = cue("i", "image", { layer_style: { layer: 7, black_bars: false, color_correction: { enabled: false, brightness: -15, saturation: 20 } } });
+    expect(getMultiColorCorrection([video, image])).toMatchObject({ enabled: null, brightness: null, saturation: null, contrast: 0 });
+    expect(buildColorCorrectionPatch(video, { brightness: 0 })).toMatchObject({
+      layer_style: { layer: 3, black_bars: true, opacity: 0.6, color_correction: { enabled: true, brightness: 0, saturation: -50 } },
+    });
+    expect(buildColorCorrectionPatch(image, { brightness: 0 })).toMatchObject({
+      layer_style: { layer: 7, black_bars: false, color_correction: { enabled: false, brightness: 0, saturation: 20 } },
+    });
+    expect(buildColorCorrectionPatch(video, { brightness: 30 })).toEqual({});
+    expect(buildColorCorrectionPatch(image, { enabled: true })).toMatchObject({ layer_style: { color_correction: { enabled: true, brightness: -15 } } });
   });
 
   it("maps semantic audio and visual fades onto each cue schema and sends only dirty keys", () => {

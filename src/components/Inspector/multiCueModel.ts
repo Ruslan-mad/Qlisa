@@ -1,4 +1,5 @@
-import type { BulkEditMetadata, CueColor, CueSummary, CueType, FadeCurve, VideoGeometry } from "../../lib/types";
+import type { BulkEditMetadata, ColorCorrectionStyle, CueColor, CueSummary, CueType, FadeCurve, LayerStyle, VideoGeometry } from "../../lib/types";
+import { DEFAULT_COLOR_CORRECTION, DEFAULT_LAYER_STYLE } from "../../lib/types";
 import { buildGeometryFitPatch } from "./geometryOutputModel";
 
 export type MultiCueRecord = CueSummary & Record<string, unknown> & {
@@ -109,6 +110,7 @@ export interface MultiCueCapabilities {
   levels: boolean;
   audioFade: boolean;
   visualFade: boolean;
+  visualEffects: boolean;
   visual: boolean;
   outputs: boolean;
 }
@@ -127,11 +129,65 @@ export interface FadeEditRuntimeCue {
 export function getMultiCueCapabilities(types: readonly CueType[]): MultiCueCapabilities {
   const hasSelection = types.length > 0;
   return {
-    levels: hasSelection && types.every((type) => type === "audio" || type === "video"),
-    audioFade: hasSelection && types.every((type) => type === "audio" || type === "video"),
+    levels: hasSelection && types.every((type) => type === "audio" || type === "video" || type === "camera"),
+    audioFade: hasSelection && (types.every((type) => type === "audio" || type === "video") || types.every((type) => type === "number")),
     visualFade: hasSelection && types.every((type) => type === "video" || type === "image" || type === "camera"),
+    visualEffects: hasSelection && types.every(supportsVisualEffects),
     visual: hasSelection && types.every((type) => type === "video" || type === "image" || type === "camera"),
-    outputs: hasSelection && types.every((type) => type === "video" || type === "image" || type === "camera" || type === "text"),
+    outputs: hasSelection && types.every((type) => type === "video" || type === "image" || type === "camera" || type === "text" || type === "timer"),
+  };
+}
+
+type CrossfadeKey = "crossfade_in_ms" | "crossfade_out_ms";
+export type VisualCrossfadePatch = Partial<Record<CrossfadeKey, number | null>>;
+
+export function getCrossfadeState(cues: readonly MultiCueRecord[], key: CrossfadeKey): ValueState<number | null> {
+  return getValueState(cues.map((cue) => (cue[key] as number | undefined) || null));
+}
+
+export function buildCrossfadePatch(cue: MultiCueRecord, patch: VisualCrossfadePatch): VisualCrossfadePatch {
+  if (!supportsVisualEffects(cue.cue_type)) return {};
+  return Object.fromEntries(Object.entries(patch).map(([key, value]) => [key, value || null]));
+}
+
+function supportsVisualEffects(type: CueType): boolean {
+  return type === "video" || type === "image";
+}
+
+export function getCueColorCorrection(cue: MultiCueRecord): ColorCorrectionStyle {
+  const layer = cue.layer_style as LayerStyle | undefined;
+  return { ...DEFAULT_COLOR_CORRECTION, ...layer?.color_correction };
+}
+
+export function getMultiColorCorrection(cues: readonly MultiCueRecord[]): { [K in keyof ColorCorrectionStyle]: ColorCorrectionStyle[K] | null } {
+  const values = cues.map(getCueColorCorrection);
+  const channel = <K extends keyof ColorCorrectionStyle>(key: K) => {
+    const state = getValueState(values.map((value) => value[key]));
+    return state.kind === "uniform" ? state.value : null;
+  };
+  return {
+    enabled: channel("enabled"),
+    brightness: channel("brightness"),
+    shadows: channel("shadows"),
+    midtones: channel("midtones"),
+    highlights: channel("highlights"),
+    contrast: channel("contrast"),
+    saturation: channel("saturation"),
+  };
+}
+
+export function buildColorCorrectionPatch(cue: MultiCueRecord, patch: Partial<ColorCorrectionStyle>): Record<string, unknown> {
+  if (!supportsVisualEffects(cue.cue_type)) return {};
+  const layer = cue.layer_style as LayerStyle | undefined;
+  const previous = getCueColorCorrection(cue);
+  if (Object.entries(patch).every(([key, value]) => previous[key as keyof ColorCorrectionStyle] === value)) return {};
+  return {
+    layer_style: {
+      ...DEFAULT_LAYER_STYLE,
+      black_bars: cue.cue_type === "video",
+      ...layer,
+      color_correction: { ...previous, ...patch },
+    },
   };
 }
 
@@ -205,7 +261,7 @@ function fadeField(
   part: FadePart,
 ): string | null {
   if (family === "audio") {
-    if (cue.cue_type !== "audio" && cue.cue_type !== "video") return null;
+    if (cue.cue_type !== "audio" && cue.cue_type !== "video" && cue.cue_type !== "number") return null;
     return `fade_${direction}_${part === "Ms" ? "ms" : "curve"}`;
   }
 

@@ -2,20 +2,8 @@ import { Section, SliderRow, ToggleRow } from "./Field";
 import { useLocale } from "../../i18n";
 import type { ColorCorrectionStyle } from "../../lib/types";
 
-/** Values are authored as percentages; zero is the neutral image. */
-export type ColorCorrection = ColorCorrectionStyle;
-
-export const DEFAULT_COLOR_CORRECTION: ColorCorrection = {
-  enabled: false,
-  brightness: 0,
-  shadows: 0,
-  midtones: 0,
-  highlights: 0,
-  contrast: 0,
-  saturation: 0,
-};
-
-type CorrectionChannel = Exclude<keyof ColorCorrection, "enabled">;
+export type ColorCorrectionChannels = Omit<ColorCorrectionStyle, "enabled">;
+type CorrectionChannel = keyof ColorCorrectionChannels;
 
 const CONTROL_ROWS: { key: CorrectionChannel; en: string; ru: string }[] = [
   { key: "brightness", en: "Brightness", ru: "Яркость" },
@@ -31,15 +19,19 @@ export function ColorCorrectionControls({
   enabled,
   value,
   disabled = false,
+  mixedLabel,
+  commitOnRelease = false,
   onEnabledChange,
   onChange,
   onReset,
 }: {
-  enabled: boolean;
-  value: ColorCorrection;
+  enabled: boolean | null;
+  value: { [K in CorrectionChannel]: number | null };
   disabled?: boolean;
+  mixedLabel?: string;
+  commitOnRelease?: boolean;
   onEnabledChange: (enabled: boolean) => void;
-  onChange: (value: ColorCorrection) => void;
+  onChange: (patch: Partial<ColorCorrectionChannels>) => void;
   onReset: () => void;
 }) {
   const { locale } = useLocale();
@@ -53,14 +45,17 @@ export function ColorCorrectionControls({
         label={isRu ? "Включить цветокоррекцию" : "Enable color correction"}
         checked={enabled}
         disabled={disabled}
+        mixedLabel={mixedLabel}
         onToggle={onEnabledChange}
       />
-      {enabled && <>
+      {enabled !== false && <>
         {CONTROL_ROWS.map(({ key, en, ru }) => (
           <SliderRow
             key={key}
             label={isRu ? ru : en}
-            value={value[key] ?? 0}
+            value={value[key]}
+            mixedLabel={mixedLabel}
+            commitOnRelease={commitOnRelease}
             min={-100}
             max={100}
             step={1}
@@ -68,7 +63,7 @@ export function ColorCorrectionControls({
             resetValue={0}
             format={(v) => `${v > 0 ? "+" : ""}${Math.round(v)}%`}
             disabled={disabled}
-            onChange={(v) => onChange({ ...value, [key]: v })}
+            onChange={(v) => onChange({ [key]: v })}
           />
         ))}
         <button

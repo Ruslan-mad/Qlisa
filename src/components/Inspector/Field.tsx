@@ -285,7 +285,7 @@ export function SliderRow({
       setDraft(next);
       if (!commitOnRelease) onChange(next);
     }
-    if (released && commitOnRelease) onChange(next);
+    if (released && commitOnRelease && next !== value) onChange(next);
   };
   const endPointer = () => {
     pointerActive.current = false;
@@ -357,7 +357,7 @@ export function SliderRow({
           setDraft(next);
           if (!commitOnRelease) onChange(next);
         }}
-        onKeyUp={() => { if (commitOnRelease) onChange(draft); }}
+        onKeyUp={() => { if (commitOnRelease && (!centered?.detent || draft !== displayValue)) onChange(draft); }}
         style={{ flex: 1, cursor: disabled ? "default" : "pointer", minWidth: 0, opacity: disabled ? 0.45 : 1 }}
       />
       <span

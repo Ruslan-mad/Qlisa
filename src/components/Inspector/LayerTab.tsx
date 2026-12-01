@@ -1,13 +1,13 @@
 // Layer tab for visual cues (Video / Image / Camera): how this cue composites
 // with the other layers on the output — stacking order, opacity, blend mode.
 
-import type { BlendMode, CameraCueData, ImageCueData, LayerStyle, VideoCueData } from "../../lib/types";
-import { DEFAULT_LAYER_STYLE } from "../../lib/types";
+import type { BlendMode, CameraCueData, ColorCorrectionStyle, ImageCueData, LayerStyle, VideoCueData } from "../../lib/types";
+import { DEFAULT_COLOR_CORRECTION, DEFAULT_LAYER_STYLE } from "../../lib/types";
 import { NumberInput, Section, SliderRow, ToggleRow, inputStyle } from "./Field";
 import { Select } from "../common/Select";
 import { useLocale } from "../../i18n";
 import type { ValueState } from "./multiCueModel";
-import { ColorCorrectionControls, DEFAULT_COLOR_CORRECTION, type ColorCorrection } from "./ColorCorrectionControls";
+import { ColorCorrectionControls } from "./ColorCorrectionControls";
 
 const BLEND_MODES: { value: BlendMode; label: string }[] = [
   { value: "normal", label: "Normal" },
@@ -148,9 +148,9 @@ export function LayerTab({
   };
   const patch = (partial: Partial<LayerStyle>) =>
     onSave({ layer_style: { ...layerStyle, ...partial } });
-  const correction = layerStyle.color_correction ?? DEFAULT_COLOR_CORRECTION;
-  const patchCorrection = (next: ColorCorrection) =>
-    patch({ color_correction: next });
+  const correction = { ...DEFAULT_COLOR_CORRECTION, ...layerStyle.color_correction };
+  const patchCorrection = (next: Partial<ColorCorrectionStyle>) =>
+    patch({ color_correction: { ...correction, ...next } });
 
   return <>
     <LayerEditor
@@ -166,7 +166,7 @@ export function LayerTab({
       <ColorCorrectionControls
         enabled={correction.enabled}
         value={correction}
-        onEnabledChange={(enabled) => patchCorrection({ ...correction, enabled })}
+        onEnabledChange={(enabled) => patchCorrection({ enabled })}
         onChange={patchCorrection}
         onReset={() => patchCorrection({ ...DEFAULT_COLOR_CORRECTION, enabled: correction.enabled })}
       />

@@ -1,3 +1,5 @@
+import { useRef } from "react";
+import type { ValueState, VisualCrossfadePatch } from "./multiCueModel";
 import { DragNumber } from "../common/DragNumber";
 import { useLocale } from "../../i18n";
 import { Grid2, MiniField, Section, inputStyle } from "./Field";
@@ -6,21 +8,19 @@ import { Grid2, MiniField, Section, inputStyle } from "./Field";
 export function VisualCrossfadeControls({
   fadeInMs,
   fadeOutMs,
+  disabled = false,
+  mixedLabel,
   onChange,
 }: {
-  fadeInMs: number | null;
-  fadeOutMs: number | null;
-  onChange: (patch: Partial<{ crossfade_in_ms: number | null; crossfade_out_ms: number | null }>) => void;
+  fadeInMs: ValueState<number | null>;
+  fadeOutMs: ValueState<number | null>;
+  disabled?: boolean;
+  mixedLabel?: string;
+  onChange: (patch: VisualCrossfadePatch) => void;
 }) {
   const { locale } = useLocale();
   const isRu = locale === "ru";
-  const update = (key: "crossfade_in_ms" | "crossfade_out_ms", raw: string) => {
-    if (raw.trim() !== "" && !Number.isFinite(Number(raw))) return;
-    const parsed = Number(raw);
-    const value = Math.round(Math.min(60, Math.max(0, parsed)) * 1000) || null;
-    const current = key === "crossfade_in_ms" ? fadeInMs : fadeOutMs;
-    if (value !== current) onChange({ [key]: value });
-  };
+  const offLabel = isRu ? "Выкл." : "Off";
 
   return (
     <Section
@@ -31,30 +31,50 @@ export function VisualCrossfadeControls({
     >
       <Grid2>
         <MiniField label={isRu ? "Кроссфейд входа (с)" : "Crossfade In (s)"}>
-          <DragNumber
-            key={`crossfade-in-${fadeInMs ?? "none"}`}
-            style={inputStyle}
-            step="0.1"
-            min="0"
-            max="60"
-            defaultValue={fadeInMs != null ? (fadeInMs / 1000).toFixed(2) : ""}
-            placeholder={isRu ? "Выкл." : "Off"}
-            onBlur={(e) => update("crossfade_in_ms", e.target.value)}
-          />
+          <CrossfadeDurationInput state={fadeInMs} disabled={disabled} offLabel={offLabel} mixedLabel={mixedLabel} onCommit={(crossfade_in_ms) => onChange({ crossfade_in_ms })} />
         </MiniField>
         <MiniField label={isRu ? "Кроссфейд выхода (с)" : "Crossfade Out (s)"}>
-          <DragNumber
-            key={`crossfade-out-${fadeOutMs ?? "none"}`}
-            style={inputStyle}
-            step="0.1"
-            min="0"
-            max="60"
-            defaultValue={fadeOutMs != null ? (fadeOutMs / 1000).toFixed(2) : ""}
-            placeholder={isRu ? "Выкл." : "Off"}
-            onBlur={(e) => update("crossfade_out_ms", e.target.value)}
-          />
+          <CrossfadeDurationInput state={fadeOutMs} disabled={disabled} offLabel={offLabel} mixedLabel={mixedLabel} onCommit={(crossfade_out_ms) => onChange({ crossfade_out_ms })} />
         </MiniField>
       </Grid2>
     </Section>
+  );
+}
+
+function CrossfadeDurationInput({
+  state,
+  disabled,
+  offLabel,
+  mixedLabel,
+  onCommit,
+}: {
+  state: ValueState<number | null>;
+  disabled: boolean;
+  offLabel: string;
+  mixedLabel?: string;
+  onCommit: (milliseconds: number | null) => void;
+}) {
+  const value = state.kind === "uniform" ? state.value : null;
+  const edited = useRef(false);
+  return (
+    <DragNumber
+      key={`${state.kind}-${value ?? "off"}`}
+      style={inputStyle}
+      step="0.1"
+      min="0"
+      max="60"
+      disabled={disabled}
+      defaultValue={value != null ? String(value / 1000) : ""}
+      placeholder={state.kind === "mixed" ? mixedLabel : offLabel}
+      onChange={() => { edited.current = true; }}
+      onBlur={(event) => {
+        if (!edited.current) return;
+        edited.current = false;
+        const seconds = Number(event.target.value);
+        if (!Number.isFinite(seconds)) return;
+        const milliseconds = Math.round(Math.min(60, Math.max(0, seconds)) * 1000) || null;
+        if (state.kind !== "uniform" || milliseconds !== value) onCommit(milliseconds);
+      }}
+    />
   );
 }

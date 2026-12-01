@@ -8,6 +8,7 @@ import type {
   FitMode,
 } from "../../lib/types";
 import {
+  DEFAULT_COLOR_CORRECTION,
   DEFAULT_GEOMETRY,
   DEFAULT_LAYER_STYLE,
   getDefaultOutputDestination,
@@ -27,6 +28,8 @@ import { displayedOutputIds } from "./OutputSelector";
 import type { OutputSelectableCue } from "./OutputSelector";
 import { MultiBasicQuickControls } from "./BasicQuickControls";
 import { LayerEditor } from "./LayerTab";
+import { ColorCorrectionControls } from "./ColorCorrectionControls";
+import { VisualCrossfadeControls } from "./VisualCrossfadeControls";
 import { GeometryEditor, type GeometryEditorState } from "./GeometryTab";
 import {
   inspectorContentStyle,
@@ -40,6 +43,11 @@ import {
   getMultiCueCapabilities,
   getMultiQuickCapabilities,
   getCueBooleanState,
+  getCrossfadeState,
+  getCueColorCorrection,
+  getMultiColorCorrection,
+  buildColorCorrectionPatch,
+  buildCrossfadePatch,
   buildMultiCueFitUpdates,
   buildQuickCuePatch,
   isCurrentApplyRequest,
@@ -258,7 +266,7 @@ function DisabledHint({ children }: { children: React.ReactNode }) {
 
 function fadeKey(cue: MultiCueRecord, family: "audio" | "visual", direction: "in" | "out", part: "ms" | "curve"): string | null {
   if (family === "audio") {
-    return cue.cue_type === "audio" || cue.cue_type === "video" ? `fade_${direction}_${part}` : null;
+    return cue.cue_type === "audio" || cue.cue_type === "video" || cue.cue_type === "number" ? `fade_${direction}_${part}` : null;
   }
   if (cue.cue_type === "video" || cue.cue_type === "camera") return `video_fade_${direction}_${part}`;
   if (cue.cue_type === "image") return `fade_${direction}_${part}`;
@@ -392,7 +400,7 @@ export function MultiCueInspector({ cueIds }: { cueIds: string[] }) {
     if (special) items.push({ id: "type", label: special, enabled: false, reason: locale === "ru" ? "Специальные настройки этого типа пока редактируются по одному cue." : "Type-specific settings are currently edited one cue at a time." });
     items.push(
       { id: "time", label: t("inspector.time"), enabled: true },
-      { id: "levels", label: t("inspector.levels"), enabled: allLevels, reason: locale === "ru" ? "Уровни доступны при выборе только Audio/Video cue." : "Levels require an Audio/Video-only selection." },
+      { id: "levels", label: t("inspector.levels"), enabled: allLevels, reason: locale === "ru" ? "Уровни доступны для аудио, видео и камер." : "Levels require Audio, Video or Camera cues." },
       { id: "fade", label: t("inspector.fade"), enabled: capabilities.audioFade || capabilities.visualFade, reason: locale === "ru" ? "У выбранных cue нет общего типа fade." : "The selected cues do not share a fade family." },
       { id: "layer", label: t("inspector.layer"), enabled: allVisual, reason: locale === "ru" ? "Слои доступны при выборе только Video/Image/Camera cue." : "Layers require a Video/Image/Camera-only selection." },
       { id: "geometry", label: t("inspector.geometry"), enabled: allVisual, reason: locale === "ru" ? "Геометрия доступна при выборе только Video/Image/Camera cue." : "Geometry requires a Video/Image/Camera-only selection." },
@@ -537,6 +545,9 @@ export function MultiCueInspector({ cueIds }: { cueIds: string[] }) {
           </Section>
         )}
         <Section title={t("inspector.flow")}>
+          {types.every((type) => type === "audio" || type === "video" || type === "image" || type === "number") && (
+            <MixedCheckbox state={deepState(cues.map((cue) => cue.background_screensaver === true))} label={t("inspector.backgroundScreensaver")} mixedLabel={mixedLabel} disabled={saving} onChange={(background_screensaver) => void save({ background_screensaver })} />
+          )}
           <MixedCheckbox state={fieldState(cues, "is_disabled")} label={t("sweepUi.disableCue")} mixedLabel={mixedLabel} disabled={saving} onChange={(is_disabled) => void save({ is_disabled })} />
         </Section>
       </>
@@ -598,6 +609,22 @@ export function MultiCueInspector({ cueIds }: { cueIds: string[] }) {
               >∞</button></MiniField>
             </Grid2>
             {onlyAudio && <Grid2><MiniField label="Rate (0.1 – 4×)"><MixedNumberInput state={fieldState(cues, "rate")} mixedLabel={mixedLabel} disabled={saving || !allRebuildEditable} step={0.1} min={0.1} max={4} onCommit={(value) => { if (value != null) void save({ rate: value }, true); }} /></MiniField></Grid2>}
+            {!onlyAudio && (
+              <Grid2>
+                <MiniField label={t("sweepUi.playbackSpeed")}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                    <MixedNumberInput
+                      state={deepState(cues.map((cue) => Math.round(Number(cue.rate ?? 1) * 100)))}
+                      mixedLabel={mixedLabel}
+                      disabled={saving || !allRebuildEditable}
+                      step={1} min={50} max={200}
+                      onCommit={(value) => { if (value != null) void save({ rate: Math.round(value) / 100 }, true); }}
+                    />
+                    <button type="button" disabled={saving || !allRebuildEditable} onClick={() => void save({ rate: 1 }, true)} title={t("sweepUi.resetPlaybackSpeed")} style={{ ...inputStyle, width: 58, whiteSpace: "nowrap" }}>100%</button>
+                  </div>
+                </MiniField>
+              </Grid2>
+            )}
             {onlyVideo && <MixedCheckbox state={fieldState(cues, "hold_last_frame")} label="Hold last frame at end (no cut to black)" mixedLabel={mixedLabel} disabled={saving || !allRebuildEditable} onChange={(hold_last_frame) => void save({ hold_last_frame }, true)} />}
           </Section>
         )}
@@ -620,8 +647,8 @@ export function MultiCueInspector({ cueIds }: { cueIds: string[] }) {
         {!allRebuildEditable && <DisabledHint>{rebuildHint}</DisabledHint>}
         <Field label={t("audioBusUi.bus")}><Select style={inputStyle} value={selectedBusValue} disabled={saving || !allRebuildEditable} onChange={(event) => { if (event.target.value !== MIXED) void save({ output_patch_id: event.target.value || null }, true); }}><option value={MIXED} disabled>{mixedLabel}</option><option value="">{t("audioBusUi.main")}</option>{patches.filter((patch) => patch.kind === "aux" && patch.enabled).map((patch) => <option key={patch.id} value={patch.id}>{patch.name}</option>)}</Select></Field>
         <Field label="Volume (dB)"><MixedSliderNumber state={volume} mixedLabel={mixedLabel} disabled={saving} min={-60} max={12} step={0.5} onCommit={(volume_db) => void save({ volume_db })} /></Field>
-        <Field label=""><button disabled title={locale === "ru" ? "Нормализация анализирует каждый файл отдельно" : "Normalization analyzes each file separately"} style={{ padding: "4px 10px", background: "var(--wc-bg-app)", border: "1px solid var(--wc-border-strong)", borderRadius: 4, color: "var(--wc-text-faint)", fontSize: 12 }}>{t("sweepUi.normalize")}</button></Field>
-        <Field label="Pan"><MixedSliderNumber state={pan} mixedLabel={mixedLabel} disabled={saving || pan.kind === "empty"} min={-1} max={1} step={0.05} onCommit={(panValue) => void save({ pan: panValue })} /></Field>
+        {!types.includes("camera") && <Field label=""><button disabled title={locale === "ru" ? "Нормализация анализирует каждый файл отдельно" : "Normalization analyzes each file separately"} style={{ padding: "4px 10px", background: "var(--wc-bg-app)", border: "1px solid var(--wc-border-strong)", borderRadius: 4, color: "var(--wc-text-faint)", fontSize: 12 }}>{t("sweepUi.normalize")}</button></Field>}
+        {pan.kind !== "empty" && <Field label="Pan"><MixedSliderNumber state={pan} mixedLabel={mixedLabel} disabled={saving} min={-1} max={1} step={0.05} onCommit={(panValue) => void save({ pan: panValue })} /></Field>}
         {matrixState.kind === "uniform" && patchState.kind !== "mixed" ? (
           <LevelMatrixGrid cueId={cues[0].id} cueIds={cueIds} matrix={matrixState.value} patchName={activePatch?.name ?? t("audioBusUi.main")} deviceChannels={activePatch?.channels ?? []} disabled={saving} onSave={(level_matrix) => void save({ level_matrix })} />
         ) : (
@@ -646,25 +673,58 @@ export function MultiCueInspector({ cueIds }: { cueIds: string[] }) {
     );
   };
 
-  const renderFade = () => <>{!allRebuildEditable && <DisabledHint>{rebuildHint}</DisabledHint>}{capabilities.visualFade && renderFadeSection("visual", "in")}{capabilities.visualFade && renderFadeSection("visual", "out")}{capabilities.audioFade && renderFadeSection("audio", "in")}{capabilities.audioFade && renderFadeSection("audio", "out")}</>;
+  const renderFade = () => <>
+    {!allRebuildEditable && <DisabledHint>{rebuildHint}</DisabledHint>}
+    {capabilities.visualFade && renderFadeSection("visual", "in")}
+    {capabilities.visualFade && renderFadeSection("visual", "out")}
+    {capabilities.audioFade && renderFadeSection("audio", "in")}
+    {capabilities.audioFade && renderFadeSection("audio", "out")}
+    {capabilities.visualEffects && (
+      <VisualCrossfadeControls
+        fadeInMs={getCrossfadeState(cues, "crossfade_in_ms")}
+        fadeOutMs={getCrossfadeState(cues, "crossfade_out_ms")}
+        mixedLabel={mixedLabel}
+        disabled={saving || !allRebuildEditable}
+        onChange={(patch) => void save((cue) => buildCrossfadePatch(cue, patch), true)}
+      />
+    )}
+  </>;
 
   const renderLayer = () => {
     const layer = nestedState<number | null>(cues, "layer_style", DEFAULT_LAYER_STYLE, "layer");
-    return <LayerEditor
-      automatic={deepState(cues.map((cue) => (((cue.layer_style as typeof DEFAULT_LAYER_STYLE | undefined) ?? DEFAULT_LAYER_STYLE).layer == null)))}
-      layer={layer}
-      opacity={nestedState(cues, "layer_style", DEFAULT_LAYER_STYLE, "opacity")}
-      blendMode={nestedState(cues, "layer_style", DEFAULT_LAYER_STYLE, "blend_mode")}
-      blackBars={deepState(cues.map((cue) => {
-        const style = cue.layer_style as (typeof DEFAULT_LAYER_STYLE | undefined);
-        return style?.black_bars ?? cue.cue_type === "video";
-      }))}
-      showBlackBars={types.every((type) => type === "video" || type === "image")}
-      disabled={saving}
-      mixedLabel={mixedLabel}
-      commitSlidersOnRelease
-      onPatch={(partial) => void patchNested("layer_style", partial)}
-    />;
+    const correction = capabilities.visualEffects ? getMultiColorCorrection(cues) : null;
+    return <>
+      <LayerEditor
+        automatic={deepState(cues.map((cue) => (((cue.layer_style as typeof DEFAULT_LAYER_STYLE | undefined) ?? DEFAULT_LAYER_STYLE).layer == null)))}
+        layer={layer}
+        opacity={nestedState(cues, "layer_style", DEFAULT_LAYER_STYLE, "opacity")}
+        blendMode={nestedState(cues, "layer_style", DEFAULT_LAYER_STYLE, "blend_mode")}
+        blackBars={deepState(cues.map((cue) => {
+          const style = cue.layer_style as (typeof DEFAULT_LAYER_STYLE | undefined);
+          return style?.black_bars ?? cue.cue_type === "video";
+        }))}
+        showBlackBars={types.every((type) => type === "video" || type === "image")}
+        disabled={saving}
+        mixedLabel={mixedLabel}
+        commitSlidersOnRelease
+        onPatch={(partial) => void patchNested("layer_style", partial)}
+      />
+      {correction && (
+        <ColorCorrectionControls
+          enabled={correction.enabled}
+          value={correction}
+          mixedLabel={mixedLabel}
+          disabled={saving}
+          commitOnRelease
+          onEnabledChange={(enabled) => void save((cue) => buildColorCorrectionPatch(cue, { enabled }))}
+          onChange={(patch) => void save((cue) => buildColorCorrectionPatch(cue, patch))}
+          onReset={() => void save((cue) => buildColorCorrectionPatch(cue, {
+            ...DEFAULT_COLOR_CORRECTION,
+            enabled: getCueColorCorrection(cue).enabled,
+          }))}
+        />
+      )}
+    </>;
   };
 
   const renderGeometry = () => {

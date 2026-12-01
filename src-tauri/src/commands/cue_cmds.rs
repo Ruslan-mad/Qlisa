@@ -1333,7 +1333,11 @@ pub fn get_cues(
                 .ok_or_else(|| "Cue not found".to_string())?;
             Ok(with_bulk_edit_metadata(
                 cue.serialize(),
-                is_fade_rebuild_editable(cue, loading.contains(id)),
+                is_fade_rebuild_editable(cue, loading.contains(id))
+                    && !number_children_match(cue, |child| {
+                        !is_fade_rebuild_editable(child, loading.contains(&child.id()))
+                            || child.has_retained_output()
+                    }),
             ))
         })
         .collect()
@@ -1460,6 +1464,10 @@ fn is_visual_fade_key(key: &str) -> bool {
     )
 }
 
+fn is_crossfade_key(key: &str) -> bool {
+    matches!(key, "crossfade_in_ms" | "crossfade_out_ms")
+}
+
 /// Rebuild fields exposed by the multi-cue inspector. Keep this explicit:
 /// `Cue::serialize` also contains derived/cache data which must remain
 /// read-only even though a factory happens to accept it on workspace load.
@@ -1475,6 +1483,7 @@ fn rebuild_key_allowed_for_type(key: &str, cue_type: CueType) -> bool {
         CueType::Video => {
             is_audio_fade_key(key)
                 || is_visual_fade_key(key)
+                || is_crossfade_key(key)
                 || matches!(
                     key,
                     "start_time_ms"
@@ -1490,9 +1499,10 @@ fn rebuild_key_allowed_for_type(key: &str, cue_type: CueType) -> bool {
         // Image uses the unprefixed fade keys for its visual fade.
         CueType::Image => {
             is_audio_fade_key(key)
+                || is_crossfade_key(key)
                 || matches!(key, "display_duration_ms" | "output_id" | "output_ids")
         }
-        CueType::Camera => is_visual_fade_key(key) || matches!(key, "output_id" | "output_ids"),
+        CueType::Camera => is_visual_fade_key(key) || matches!(key, "output_id" | "output_ids" | "output_patch_id"),
         CueType::Browser => matches!(key, "url" | "output_id" | "output_ids" | "reload_on_go" | "zoom"),
         CueType::Text => matches!(key, "display_duration_ms" | "output_id" | "output_ids"),
         CueType::Timer => matches!(key, "timer_duration_ms" | "mode" | "format" | "font" | "font_size" | "text_color" | "output_id" | "output_ids" | "screen_index" | "sound_start" | "sound_end" | "sound_start_preset" | "sound_end_preset" | "sound_start_path" | "sound_end_path" | "sound_volume" | "sound_patch_id" | "finish_and_hide"),
@@ -1525,6 +1535,13 @@ fn validate_rebuild_bulk_value(key: &str, value: &serde_json::Value) -> Result<(
         | "start_time_ms"
         | "end_time_ms"
         | "display_duration_ms" => validate_nullable_u64(key, value),
+        "crossfade_in_ms" | "crossfade_out_ms" => {
+            if value.is_null() || value.as_u64().is_some_and(|duration| duration <= 60_000) {
+                Ok(())
+            } else {
+                Err(format!("{key} must be an integer from 0 to 60000 or null"))
+            }
+        }
         "timer_duration_ms" => value.as_u64().filter(|v| *v <= 86_400_000).map(|_| ()).ok_or_else(|| "timer_duration_ms must be from 0 to 86400000".to_string()),
         "fade_in_curve" | "fade_out_curve" | "video_fade_in_curve" | "video_fade_out_curve" => {
             if value.is_null()
@@ -1817,6 +1834,11 @@ fn classify_live_in_place_patch(
             key if is_common_bulk_key(key) => {
                 validate_common_bulk_value(key, value, &mut patch.direct.common)?
             }
+            "background_screensaver" if matches!(cue_type, CueType::Number | CueType::Audio | CueType::Video | CueType::Image) => {
+                patch.direct.background_screensaver =
+                    Some(value.as_bool().ok_or("background_screensaver must be a boolean")?);
+                has_live_field = true;
+            }
             "volume_db" if matches!(cue_type, CueType::Audio | CueType::Video | CueType::Mic | CueType::Camera) => {
                 patch.audio.get_or_insert_with(Default::default).volume_db =
                     Some(validated_live_db(value)?);
@@ -2103,6 +2125,17 @@ fn is_fade_rebuild_editable(cue: &dyn Cue, is_loading: bool) -> bool {
     is_fade_rebuild_editable_state(cue.state(), cue.is_preloaded_or_loading(), is_loading)
 }
 
+fn number_children_match(cue: &dyn Cue, predicate: impl Fn(&dyn Cue) -> bool) -> bool {
+    fn matches_descendant(cue: &dyn Cue, predicate: &impl Fn(&dyn Cue) -> bool) -> bool {
+        cue.child_cues().is_some_and(|children| {
+            children.iter().any(|child| {
+                predicate(child.as_ref()) || matches_descendant(child.as_ref(), predicate)
+            })
+        })
+    }
+    cue.cue_type() == CueType::Number && matches_descendant(cue, &predicate)
+}
+
 /// Add inspector-only metadata to a read payload. This is deliberately added
 /// after `Cue::serialize`, so it cannot be persisted in a project or accepted
 /// as an editable cue property.
@@ -2249,6 +2282,11 @@ fn prepare_bulk_update(
 
     reject_group_rebuild(cue, &update.properties)?;
     ensure_rebuild_safe(cue, is_loading, "properties")?;
+    if number_children_match(cue, |child| {
+        !is_fade_rebuild_editable(child, false) || child.has_retained_output()
+    }) {
+        return Err("Stop or reset the Number's children before changing its shared fades".into());
+    }
     validate_visual_output_pair(properties)?;
 
     let mut json = cue.serialize();
@@ -2351,15 +2389,21 @@ pub fn bulk_update_cues(
     let loading = state.loading_cues.lock().map_err(|e| e.to_string())?;
 
     let mut prepared = Vec::with_capacity(updates.len());
-    for (update, id) in updates.iter().zip(parsed_ids) {
+    for (update, id) in updates.iter().zip(parsed_ids.iter().copied()) {
         let cue = cue_list.get_recursive(&id).ok_or("Cue not found")?;
-        prepared.push(prepare_bulk_update(
+        let prepared_update = prepare_bulk_update(
             cue,
             update,
             &registry,
-            loading.contains(&id),
+            loading.contains(&id) || number_children_match(cue, |child| loading.contains(&child.id())),
             media_project_dir.as_deref(),
-        )?);
+        )?;
+        if prepared_update.rebuilt.is_some()
+            && number_children_match(cue, |child| parsed_ids.contains(&child.id()))
+        {
+            return Err("Update a Number's shared fades separately from its children".into());
+        }
+        prepared.push(prepared_update);
     }
     drop(loading);
 
@@ -2792,6 +2836,34 @@ mod bulk_update_tests {
                 300
             );
         }
+    }
+
+    #[test]
+    fn bulk_crossfade_updates_only_the_requested_direction_and_honors_runtime_locks() {
+        let mut list = CueList::new("test");
+        let video = VideoCueFactory.from_json(serde_json::json!({ "crossfade_out_ms": 400 })).unwrap();
+        let image = ImageCueFactory.from_json(serde_json::json!({ "crossfade_out_ms": 800 })).unwrap();
+        let video_id = video.id();
+        let image_id = image.id();
+        list.cues.extend([video, image]);
+        let registry = registry();
+        let updates = [video_id, image_id].map(|id| entry(id, serde_json::json!({ "crossfade_in_ms": 1250 })));
+        let prepared = prepare_all(&list, &updates, &registry).unwrap();
+        apply_all(&mut list, prepared);
+        for (id, out) in [(video_id, 400), (image_id, 800)] {
+            let saved = list.get_recursive(&id).unwrap().serialize();
+            assert_eq!(saved["crossfade_in_ms"], 1250);
+            assert_eq!(saved["crossfade_out_ms"], out);
+        }
+        let clear = entry(image_id, serde_json::json!({ "crossfade_in_ms": 0 }));
+        let prepared = prepare_all(&list, &[clear], &registry).unwrap();
+        apply_all(&mut list, prepared);
+        assert!(list.get_recursive(&image_id).unwrap().serialize()["crossfade_in_ms"].is_null());
+        for invalid in [serde_json::json!(-1), serde_json::json!(60_001), serde_json::json!(10.5)] {
+            assert!(validate_rebuild_bulk_value("crossfade_out_ms", &invalid).is_err());
+        }
+        assert!(!rebuild_key_allowed_for_type("crossfade_out_ms", CueType::Camera));
+        assert!(prepare_bulk_update(list.get_recursive(&video_id).unwrap(), &updates[0], &registry, true, None).is_err());
     }
 
     #[test]

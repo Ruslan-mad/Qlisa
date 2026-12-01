@@ -576,6 +576,16 @@ export interface ColorCorrectionStyle {
   saturation: number;
 }
 
+export const DEFAULT_COLOR_CORRECTION: ColorCorrectionStyle = {
+  enabled: false,
+  brightness: 0,
+  shadows: 0,
+  midtones: 0,
+  highlights: 0,
+  contrast: 0,
+  saturation: 0,
+};
+
 /** Compositing properties of a visual cue (QLab layer model). */
 export interface LayerStyle {
   /** Stacking order 1–1000 (higher = closer to the viewer). null = automatic (newest on top). */

@@ -162,8 +162,8 @@ export function FadeTab({
       )}
       {(cue.cue_type === "video" || cue.cue_type === "image") && (
         <VisualCrossfadeControls
-          fadeInMs={visualCrossfadeCue.crossfade_in_ms ?? null}
-          fadeOutMs={visualCrossfadeCue.crossfade_out_ms ?? null}
+          fadeInMs={{ kind: "uniform", value: visualCrossfadeCue.crossfade_in_ms || null }}
+          fadeOutMs={{ kind: "uniform", value: visualCrossfadeCue.crossfade_out_ms || null }}
           onChange={(p) => onSave(p as Partial<VideoCueData | ImageCueData>)}
         />
       )}
