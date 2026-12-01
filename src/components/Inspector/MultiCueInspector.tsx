@@ -287,11 +287,12 @@ function specialisedTab(type: CueType, t: (key: string) => string): string | nul
   return labels[type] ?? null;
 }
 
-export function MultiCueInspector({ cueIds }: { cueIds: string[] }) {
+export function MultiCueInspector({ cueIds, reloadToken }: { cueIds: string[]; reloadToken?: number }) {
   const { t, locale } = useLocale();
   const selectionKey = cueIds.join("\u001f");
   const selectionRef = useRef(selectionKey);
   const loadGeneration = useRef(0);
+  const loadedSelection = useRef<string | null>(null);
   const saveGeneration = useRef(0);
   const capabilityRefreshGeneration = useRef(0);
   const capabilityRefreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -319,6 +320,10 @@ export function MultiCueInspector({ cueIds }: { cueIds: string[] }) {
     previousRuntimeSnapshot.current = null;
   }, [selectionKey]);
 
+  useLayoutEffect(() => {
+    ++loadGeneration.current;
+  }, [selectionKey, reloadToken]);
+
   const load = async (showLoading: boolean) => {
     const generation = ++loadGeneration.current;
     if (showLoading) setLoading(true);
@@ -335,13 +340,17 @@ export function MultiCueInspector({ cueIds }: { cueIds: string[] }) {
   };
 
   useEffect(() => {
-    setCues(null);
-    setTab("basics");
-    setError(null);
-    setSaving(false);
-    void load(true);
+    const selectionChanged = loadedSelection.current !== selectionKey;
+    loadedSelection.current = selectionKey;
+    if (selectionChanged) {
+      setCues(null);
+      setTab("basics");
+      setError(null);
+      setSaving(false);
+    }
+    void load(selectionChanged);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectionKey]);
+  }, [selectionKey, reloadToken]);
 
   useEffect(() => {
     getOutputPatchTable()

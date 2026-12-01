@@ -177,7 +177,7 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
   }, [selectedCue?.id, selectedCue?.cue_type, selectedCue?.number_master_id, selectedCue?.state, selectedCueIds.length, reloadToken]);
 
   if (selectedCueIds.length > 1) {
-    return <MultiCueInspector cueIds={selectedCueIds} />;
+    return <MultiCueInspector cueIds={selectedCueIds} reloadToken={reloadToken} />;
   }
 
   if (!selectedCue || !cueData) {
