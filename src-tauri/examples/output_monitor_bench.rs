@@ -326,6 +326,8 @@ fn is_image_path(path: &Path) -> bool {
 fn configure_output(output: &OutputEngine, path: &Path, layers: u32, is_image: bool) -> Result<()> {
     for layer in 0..layers {
         output.show_content(ContentRequest {
+            crossfade: None,
+            playback_rate: 1.0,
             file_path: path,
             is_image,
             fade_in_ms: 500,
@@ -386,6 +388,8 @@ fn write_solid_bmp(path: &Path, rgb: [u8; 3]) -> Result<()> {
 
 fn show_check_image(output: &OutputEngine, output_id: &str, path: &Path) -> Result<()> {
     output.show_content(ContentRequest {
+        crossfade: None,
+        playback_rate: 1.0,
         file_path: path,
         is_image: true,
         fade_in_ms: 0,

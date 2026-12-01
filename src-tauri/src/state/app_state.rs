@@ -3,7 +3,7 @@
 //! All mutable state is wrapped in `Arc<Mutex<...>>` so it can be safely
 //! accessed from multiple Tauri command handler threads.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -81,6 +81,11 @@ pub struct AppState {
     pub preview_generation: Arc<AtomicU64>,
     /// Isolated FFmpeg conversion jobs and their cancellation handles.
     pub media_converter: Arc<crate::media_converter::MediaConverterManager>,
+    /// Runtime-only sequence of the latest cue-fired events. This mirrors the
+    /// frontend ordering used to choose the active Presentation, without
+    /// storing playback history in a project file.
+    pub cue_start_order: Arc<Mutex<HashMap<Uuid, u64>>>,
+    pub cue_start_order_counter: Arc<AtomicU64>,
 }
 
 /// Runtime ownership of a preview mix. A new preview replaces this one, so
@@ -177,6 +182,22 @@ impl AppState {
             preview_session: Arc::new(Mutex::new(None)),
             preview_generation: Arc::new(AtomicU64::new(0)),
             media_converter: Arc::new(crate::media_converter::MediaConverterManager::new()),
+            cue_start_order: Arc::new(Mutex::new(HashMap::new())),
+            cue_start_order_counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Record one cue-fired event in memory only. A full workspace replacement
+    /// may leave old IDs in the map; the active-presentation lookup prunes them
+    /// against the current workspace before using this order.
+    pub fn record_cue_fired(&self, cue_id: Uuid) {
+        let order = self.cue_start_order_counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| Some(value.saturating_add(1)))
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        if let Ok(mut orders) = self.cue_start_order.lock() {
+            if orders.len() > 4096 { orders.clear(); }
+            orders.insert(cue_id, order);
         }
     }
 

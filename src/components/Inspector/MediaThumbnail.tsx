@@ -100,6 +100,7 @@ export function MediaPreview({
   startMs = 0,
   durationMs = 0,
   sourceRevision,
+  playbackRate = 1,
   maxHeight = 180,
 }: {
   cueId: string;
@@ -108,13 +109,14 @@ export function MediaPreview({
   startMs?: number;
   durationMs?: number;
   sourceRevision?: string;
+  playbackRate?: number;
   maxHeight?: number;
 }) {
   if (kind === "image") {
     return <MediaThumbnail path={path} seekInto={false} sourceRevision={sourceRevision} maxHeight={maxHeight} />;
   }
 
-  return <VideoPreview cueId={cueId} path={path} sourceRevision={sourceRevision} startMs={startMs} durationMs={durationMs} maxHeight={maxHeight} />;
+  return <VideoPreview cueId={cueId} path={path} sourceRevision={sourceRevision} startMs={startMs} durationMs={durationMs} playbackRate={playbackRate} maxHeight={maxHeight} />;
 }
 
 type PreviewFrameMetadata = { mediaTime: number; presentedFrames: number };
@@ -129,6 +131,7 @@ function VideoPreview({
   sourceRevision,
   startMs,
   durationMs,
+  playbackRate,
   maxHeight,
 }: {
   cueId: string;
@@ -136,6 +139,7 @@ function VideoPreview({
   sourceRevision?: string;
   startMs: number;
   durationMs: number;
+  playbackRate: number;
   maxHeight: number;
 }) {
   const { t } = useLocale();
@@ -158,6 +162,13 @@ function VideoPreview({
     && authorizedSource.sourceRevision === sourceRevision
     ? authorizedSource.url
     : null;
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.playbackRate = Number.isFinite(playbackRate) ? Math.min(2, Math.max(0.5, playbackRate)) : 1;
+    video.preservesPitch = false;
+  }, [playbackRate, source]);
 
   useEffect(() => {
     useVideoPreviewTransport.getState().activate(identity, startMs, durationMs);
@@ -298,6 +309,8 @@ function VideoPreview({
           onLoadedMetadata={(event) => {
             const video = event.currentTarget;
             if (videoRef.current !== video) return;
+            video.playbackRate = Number.isFinite(playbackRate) ? Math.min(2, Math.max(0.5, playbackRate)) : 1;
+            video.preservesPitch = false;
             let current = useVideoPreviewTransport.getState();
             if (video && current.identity === identity) {
               if (Number.isFinite(video.duration) && video.duration > 0) {

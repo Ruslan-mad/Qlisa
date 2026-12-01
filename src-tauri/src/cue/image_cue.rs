@@ -13,7 +13,7 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::engine::output_engine::{ContentRequest, LayerStyle, VideoGeometry, VoiceId};
+use crate::engine::output_engine::{ContentRequest, LayerStyle, VideoGeometry, VisualCrossfade, VoiceId};
 
 use super::{
     context::{CueContext, CueEvent},
@@ -66,6 +66,7 @@ pub struct ImageCue {
     pub geometry_by_output: HashMap<String, VideoGeometry>,
     /// Compositing (stacking layer, base opacity, blend mode).
     pub layer_style: LayerStyle,
+    pub crossfade: VisualCrossfade,
     pub output_id: Option<String>,
     pub output_ids: Vec<String>,
 
@@ -118,6 +119,7 @@ impl ImageCue {
             output_ids: Vec::new(),
             is_disabled: false,
             background_screensaver: false,
+            crossfade: VisualCrossfade::default(),
             active_voice_id: None,
             in_pre_wait: false,
             play_generation: 0,
@@ -162,7 +164,11 @@ impl ImageCue {
         let voice_id = context.output_engine.show_content_multi_with_geometry(ContentRequest {
             file_path: path,
             is_image: true,
+            playback_rate: 1.0,
             fade_in_ms,
+            crossfade: (!self.background_screensaver && context.visual_crossfade_allowed
+                && context.visual_group_order().is_none())
+                .then_some(self.crossfade),
             loop_count: 0,
             initial_seek_action_ms: None,
             start_ms: None,
@@ -686,6 +692,8 @@ impl Cue for ImageCue {
             "fade_in_ms": self.fade_in.as_ref().map(|f| f.duration_ms),
             "fade_in_curve": self.fade_in.as_ref().map(|f| f.curve),
             "fade_out_ms": self.fade_out.as_ref().map(|f| f.duration_ms),
+            "crossfade_in_ms": (self.crossfade.in_ms > 0).then_some(self.crossfade.in_ms),
+            "crossfade_out_ms": (self.crossfade.out_ms > 0).then_some(self.crossfade.out_ms),
             "fade_out_curve": self.fade_out.as_ref().map(|f| f.curve),
             "display_duration_ms": self.display_duration_ms,
             "geometry": self.geometry,
@@ -795,6 +803,7 @@ impl CueFactory for ImageCueFactory {
         if let Some(b) = value.get("is_disabled").and_then(|v| v.as_bool()) {
             cue.is_disabled = b;
         }
+        cue.crossfade = VisualCrossfade::from_json(&value);
         cue.background_screensaver = value.get("background_screensaver").and_then(Value::as_bool).unwrap_or(false);
 
         Ok(Box::new(cue))

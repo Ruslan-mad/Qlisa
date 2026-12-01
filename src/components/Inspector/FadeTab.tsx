@@ -3,6 +3,7 @@ import { Grid2, MiniField, Section, inputStyle } from "./Field";
 import { CurveSelect } from "../common/CurveSelect";
 import { DragNumber } from "../common/DragNumber";
 import { useLocale } from "../../i18n";
+import { VisualCrossfadeControls } from "./VisualCrossfadeControls";
 
 function FadeSection({
   label,
@@ -82,6 +83,10 @@ export function FadeTab({
   const isCamera = cue.cue_type === "camera";
   const isVideo = !isCamera && "video_fade_in_ms" in cue;
   const vc = isVideo ? (cue as VideoCueData) : null;
+  const visualCrossfadeCue = cue as typeof cue & {
+    crossfade_in_ms?: number | null;
+    crossfade_out_ms?: number | null;
+  };
 
   return (
     <>
@@ -154,6 +159,13 @@ export function FadeTab({
             onChange={(p) => onSave(p)}
           />
         </>
+      )}
+      {(cue.cue_type === "video" || cue.cue_type === "image") && (
+        <VisualCrossfadeControls
+          fadeInMs={visualCrossfadeCue.crossfade_in_ms ?? null}
+          fadeOutMs={visualCrossfadeCue.crossfade_out_ms ?? null}
+          onChange={(p) => onSave(p as Partial<VideoCueData | ImageCueData>)}
+        />
       )}
     </>
   );

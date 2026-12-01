@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::cue::gain_envelope::GainEnvelope;
 use crate::cue::normalization::NormalizationProfile;
 
-use crate::engine::output_engine::{ContentRequest, LayerStyle, SurfaceId, VideoGeometry, VoiceId};
+use crate::engine::output_engine::{ContentRequest, LayerStyle, SurfaceId, VideoGeometry, VisualCrossfade, VoiceId};
 use crate::engine::ring_command::FadeCurve as EngineFadeCurve;
 use crate::engine::voice::{FadeDirection, FadeState, Voice};
 
@@ -62,6 +62,8 @@ pub struct VideoCue {
     pub file_path: Option<PathBuf>,
     /// Playback volume in dB (−60 to +12).
     pub volume_db: f64,
+    /// Playback speed multiplier. Pitch follows the playback speed.
+    pub rate: f64,
     /// Optional source-file gain automation for the paired audio voice.
     pub gain_envelope: Option<GainEnvelope>,
     /// Optional source-specific normalization profile for the paired audio voice.
@@ -97,6 +99,7 @@ pub struct VideoCue {
     pub geometry_by_output: HashMap<String, VideoGeometry>,
     /// Compositing (stacking layer, base opacity, blend mode).
     pub layer_style: LayerStyle,
+    pub crossfade: VisualCrossfade,
     /// True only for Video Cues created from a presentation import.
     pub presentation_video_imported: bool,
     /// Original shape metadata for a video imported from a presentation.
@@ -212,6 +215,7 @@ impl VideoCue {
             continue_mode: ContinueMode::DoNotContinue,
             file_path: None,
             volume_db: 0.0,
+            rate: 1.0,
             gain_envelope: None,
             normalization: None,
             muted: false,
@@ -238,6 +242,7 @@ impl VideoCue {
             slices: crate::cue::types::SliceList::default(),
             is_disabled: false,
             background_screensaver: false,
+            crossfade: VisualCrossfade::default(),
             active_voice_id: None,
             decoded_samples: None,
             stream_path: None,
@@ -268,6 +273,10 @@ impl VideoCue {
             FadeCurve::SCurve => EngineFadeCurve::SCurve,
             FadeCurve::Exponential => EngineFadeCurve::Exponential,
         }
+    }
+
+    fn effective_rate(&self) -> f64 {
+        if self.rate.is_finite() { self.rate.clamp(0.5, 2.0) } else { 1.0 }
     }
 
     /// Resolve the slice segments within the clip window as
@@ -390,11 +399,12 @@ impl VideoCue {
             context.media_project_dir(),
             self.start_time.map(|time| time.as_millis() as u64),
             self.end_time.map(|time| time.as_millis() as u64),
-            1.0,
+            self.effective_rate(),
         );
         // SAFETY: voice is still paused and has not been submitted for playback.
         unsafe { voice.set_initial_normalization_gain(normalization_gain); }
         voice.inner.set_muted(self.muted);
+        voice.inner.set_rate(self.effective_rate() as f32);
         if self.loop_count > 0 || !self.slices.is_empty() {
             if let Some(stream) = &voice.stream {
                 if self.loop_count > 0 && self.slices.is_empty() {
@@ -597,7 +607,11 @@ impl VideoCue {
         let voice_id = match context.output_engine.show_content_multi_with_geometry(ContentRequest {
             file_path: &path,
             is_image: false,
+            playback_rate: self.effective_rate(),
             fade_in_ms,
+            crossfade: (!self.background_screensaver && context.visual_crossfade_allowed
+                && context.visual_group_order().is_none())
+                .then_some(self.crossfade),
             loop_count: self.loop_count,
             initial_seek_action_ms: self.initial_seek_action_ms.take(),
             start_ms,
@@ -1080,7 +1094,7 @@ impl Cue for VideoCue {
             self.cached_duration,
             self.start_time,
             self.end_time,
-            1.0,
+            self.effective_rate(),
         ))
     }
 
@@ -1093,7 +1107,7 @@ impl Cue for VideoCue {
             self.cached_duration,
             self.start_time,
             self.end_time,
-            1.0,
+            self.effective_rate(),
             self.loop_count,
         ))
     }
@@ -1204,7 +1218,9 @@ impl Cue for VideoCue {
                 return None;
             } else {
                 let total_ms: u64 = segments.iter().map(|&(s, e, c)| (e - s) * c as u64).sum();
-                return Some(Duration::from_millis(total_ms));
+                return Some(Duration::from_secs_f64(
+                    total_ms as f64 / 1000.0 / self.effective_rate(),
+                ));
             }
         }
         if self.loop_count == u32::MAX {
@@ -1214,7 +1230,8 @@ impl Cue for VideoCue {
             let start = self.start_time.unwrap_or(Duration::ZERO);
             let end = self.end_time.unwrap_or(d);
             let base = end.saturating_sub(start);
-            base * (self.loop_count + 1)
+            Duration::from_secs_f64(base.as_secs_f64() / self.effective_rate())
+                * (self.loop_count + 1)
         })
     }
 
@@ -1297,13 +1314,14 @@ impl Cue for VideoCue {
     }
 
     fn rebase_normalization_source_revision(&mut self, source_project_dir: Option<&std::path::Path>, destination_project_dir: Option<&std::path::Path>) {
+        let effective_rate = self.effective_rate();
         if let (Some(profile), Some(path)) = (self.normalization.as_mut(), self.file_path.as_deref()) {
             if let Some(old_revision) = crate::engine::media_cache::media_source_revision(path, source_project_dir) {
                 if profile.validate().is_ok() && profile.matches_clip(
                     &old_revision,
                     self.start_time.map(|time| time.as_millis() as u64),
                     self.end_time.map(|time| time.as_millis() as u64),
-                    1.0,
+                    effective_rate,
                 ) {
                     if let Some(revision) = crate::engine::media_cache::media_source_revision(path, destination_project_dir) {
                         profile.source_revision = revision;
@@ -1468,8 +1486,11 @@ impl Cue for VideoCue {
             "background_screensaver": self.background_screensaver,
             "cached_duration_ms": self.cached_duration.map(|d| d.as_millis() as u64),
         });
+        let object = value.as_object_mut().expect("cue serialization is an object");
+        object.insert("rate".into(), json!(self.effective_rate()));
+        object.insert("crossfade_in_ms".into(), json!((self.crossfade.in_ms > 0).then_some(self.crossfade.in_ms)));
+        object.insert("crossfade_out_ms".into(), json!((self.crossfade.out_ms > 0).then_some(self.crossfade.out_ms)));
         if self.presentation_video_imported {
-            let object = value.as_object_mut().expect("cue serialization is an object");
             object.insert("presentation_video_imported".into(), json!(true));
             object.insert("presentation_video_layout".into(), json!(self.presentation_video_layout));
             object.insert("presentation_video_layout_supported".into(), json!(self.presentation_video_layout_supported));
@@ -1528,6 +1549,11 @@ impl CueFactory for VideoCueFactory {
         }
         if let Some(db) = value.get("volume_db").and_then(|v| v.as_f64()) {
             cue.volume_db = db;
+        }
+        if let Some(rate) = value.get("rate").and_then(|v| v.as_f64()) {
+            if rate.is_finite() && (0.5..=2.0).contains(&rate) {
+                cue.rate = rate;
+            }
         }
         if let Some(raw) = value.get("gain_envelope") {
             if !raw.is_null() {
@@ -1680,6 +1706,7 @@ impl CueFactory for VideoCueFactory {
         if let Some(b) = value.get("is_disabled").and_then(|v| v.as_bool()) {
             cue.is_disabled = b;
         }
+        cue.crossfade = VisualCrossfade::from_json(&value);
         cue.background_screensaver = value.get("background_screensaver").and_then(Value::as_bool).unwrap_or(false);
         if let Some(ms) = value.get("cached_duration_ms").and_then(|v| v.as_u64()) {
             cue.cached_duration = Some(Duration::from_millis(ms));
@@ -1813,6 +1840,23 @@ mod tests {
         assert!(cue.preload(&context).is_err(), "Load Cue must refuse invalid placement");
         assert_eq!(output.0.load(Ordering::SeqCst), 0, "invalid placement must fail before show_content");
         assert_eq!(cue.state(), CueState::Standby, "refused playback must preserve the cue in Standby");
+    }
+
+    #[test]
+    fn playback_rate_defaults_for_old_projects_and_scales_video_duration() {
+        let legacy = VideoCueFactory.from_json(json!({ "type": "video" })).unwrap();
+        assert_eq!(legacy.serialize()["rate"], 1.0);
+
+        let mut cue = VideoCue::new();
+        cue.cached_duration = Some(Duration::from_secs(12));
+        cue.start_time = Some(Duration::from_secs(2));
+        cue.end_time = Some(Duration::from_secs(10));
+        cue.loop_count = 1;
+        cue.rate = 2.0;
+        assert_eq!(cue.duration(), Some(Duration::from_secs(8)));
+
+        cue.rate = 0.5;
+        assert_eq!(cue.duration(), Some(Duration::from_secs(32)));
     }
 
     #[test]
@@ -1981,6 +2025,7 @@ mod tests {
             opacity: 0.5,
             blend_mode: BlendMode::Multiply,
             black_bars: false,
+            color_correction: None,
         };
 
         let json = cue.serialize();

@@ -69,9 +69,10 @@ pub async fn analyze_audio_normalization(
         let json = cue.serialize();
         let start_ms = json.get("start_time_ms").and_then(serde_json::Value::as_u64);
         let end_ms = json.get("end_time_ms").and_then(serde_json::Value::as_u64);
-        let rate = if cue.cue_type() == CueType::Audio { json.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0) } else { 1.0 };
-        if !rate.is_finite() || !(0.1..=4.0).contains(&rate) {
-            return Err("INVALID_SETTINGS: cue rate must be from 0.1 to 4".into());
+        let rate = if matches!(cue.cue_type(), CueType::Audio | CueType::Video) { json.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0) } else { 1.0 };
+        let valid_rate = if cue.cue_type() == CueType::Video { (0.5..=2.0).contains(&rate) } else { (0.1..=4.0).contains(&rate) };
+        if !rate.is_finite() || !valid_rate {
+            return Err("INVALID_SETTINGS: cue rate is outside its supported range".into());
         }
         let project_dir = ws.file_path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
         (path, project_dir, start_ms, end_ms, rate, ws.media_cache_scope())
@@ -106,7 +107,7 @@ pub async fn analyze_audio_normalization(
     let current_revision = media_source_revision(&resolved_current, project_dir.as_deref()).ok_or("STALE_SOURCE: media file is missing")?;
     let current_start = current_json.get("start_time_ms").and_then(serde_json::Value::as_u64);
     let current_end = current_json.get("end_time_ms").and_then(serde_json::Value::as_u64);
-    let current_rate = if current.cue_type() == CueType::Audio { current_json.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0) } else { 1.0 };
+    let current_rate = if matches!(current.cue_type(), CueType::Audio | CueType::Video) { current_json.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0) } else { 1.0 };
     if resolved_current != resolved_path || !profile.matches_clip(&current_revision, current_start, current_end, current_rate) {
         return Err("STALE_SOURCE: cue media, trim, or rate changed during analysis".into());
     }

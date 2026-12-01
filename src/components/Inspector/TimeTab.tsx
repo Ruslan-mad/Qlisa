@@ -32,6 +32,7 @@ export function TimeTab({
 }) {
   const { t } = useLocale();
   const liveState = selectedCue?.state ?? "standby";
+  const playbackSpeedLocked = liveState === "running" || liveState === "paused";
   const liveDurationMs = selectedCue?.duration_ms ?? cue.duration_ms ?? null;
   // file_duration_ms = duration of one loop iteration (no loop multiplier).
   const fileDurationMs: number | null = selectedCue?.file_duration_ms ?? cue.file_duration_ms ?? null;
@@ -221,6 +222,30 @@ export function TimeTab({
                   max={4}
                   onCommit={(v) => onSave({ rate: v })}
                 />
+              </MiniField>
+            </Grid2>
+          )}
+
+          {isVideo && (
+            <Grid2>
+              <MiniField label={t("sweepUi.playbackSpeed")}>
+                <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                  <NumberInput
+                    value={Math.round((cue.rate ?? 1) * 100)}
+                    step={1}
+                    min={50}
+                    max={200}
+                    disabled={playbackSpeedLocked}
+                    onCommit={(v) => onSave({ rate: Math.max(50, Math.min(200, Math.round(v))) / 100 })}
+                  />
+                  <button
+                    type="button"
+                    title={t("sweepUi.resetPlaybackSpeed")}
+                    onClick={() => onSave({ rate: 1 })}
+                    disabled={playbackSpeedLocked}
+                    style={{ ...inputStyle, width: 58, cursor: playbackSpeedLocked ? "default" : "pointer", whiteSpace: "nowrap", opacity: playbackSpeedLocked ? 0.55 : 1 }}
+                  >100%</button>
+                </div>
               </MiniField>
             </Grid2>
           )}

@@ -244,6 +244,8 @@ export interface CueSummary {
   pre_wait_ms: number;
   post_wait_ms: number;
   duration_ms: number | null;
+  /** Playback speed multiplier for audio and video cues; defaults to 1x. */
+  playback_rate?: number;
   file_path: string | null;
   /** Runtime revision of the assigned media source, used to invalidate derived previews. */
   media_source_revision?: string;
@@ -563,6 +565,17 @@ export type BlendMode =
   | "soft_light" | "hard_light" | "darken" | "lighten"
   | "color_dodge" | "color_burn" | "difference" | "exclusion" | "subtract";
 
+/** Per-layer SDR color adjustments. Values are percentages with neutral zero. */
+export interface ColorCorrectionStyle {
+  enabled: boolean;
+  brightness: number;
+  shadows: number;
+  midtones: number;
+  highlights: number;
+  contrast: number;
+  saturation: number;
+}
+
 /** Compositing properties of a visual cue (QLab layer model). */
 export interface LayerStyle {
   /** Stacking order 1–1000 (higher = closer to the viewer). null = automatic (newest on top). */
@@ -572,6 +585,8 @@ export interface LayerStyle {
   blend_mode: BlendMode;
   /** Fill areas outside the media frame with opaque black. */
   black_bars: boolean;
+  /** Optional live GPU color transform. */
+  color_correction?: ColorCorrectionStyle | null;
 }
 
 /** Default compositing (automatic layer, fully opaque, normal blending). */
@@ -586,6 +601,8 @@ export const DEFAULT_LAYER_STYLE: LayerStyle = {
 export interface VideoCueData extends CueSummary {
   notes: string;
   volume_db: number;
+  /** Playback speed multiplier, 0.5–2.0. */
+  rate: number;
   muted: boolean;
   normalization?: NormalizationProfile | null;
   /** Crosspoint levels in dB for the video's audio track. See AudioCueData. */
@@ -603,6 +620,9 @@ export interface VideoCueData extends CueSummary {
   /** Visual (GL overlay) fade-out — independent from audio. */
   video_fade_out_ms: number | null;
   video_fade_out_curve: FadeCurve | null;
+  /** Visual replacement crossfades (separate from Fade In/Out). */
+  crossfade_in_ms?: number | null;
+  crossfade_out_ms?: number | null;
   start_time_ms: number | null;
   end_time_ms: number | null;
   loop_count: number;
@@ -663,6 +683,9 @@ export interface ImageCueData extends CueSummary {
   fade_in_curve: FadeCurve | null;
   fade_out_ms: number | null;
   fade_out_curve: FadeCurve | null;
+  /** Visual replacement crossfades (separate from Fade In/Out). */
+  crossfade_in_ms?: number | null;
+  crossfade_out_ms?: number | null;
   /** How long the image stays on screen in ms. null = infinite (hold until stopped). */
   display_duration_ms: number | null;
   geometry: VideoGeometry;

@@ -4,6 +4,7 @@ export type NumberVisualAction = CueSummary & {
   start_time_ms?: number | null;
   end_time_ms?: number | null;
   display_duration_ms?: number | null;
+  rate?: number;
   timeline_start_ms?: number;
   timeline_end_ms?: number;
   /** The child is configured to repeat its cropped source until the Number ends. */
@@ -22,6 +23,14 @@ export interface NumberAudioSegment {
 }
 
 type WaveformAsset = WaveformData | null | undefined;
+
+type CueWithPlaybackRate = { playback_rate?: number | null; rate?: number | null };
+
+/** Full Audio/Video cue data uses `rate`; compact summaries use `playback_rate`. */
+export function cuePlaybackRate(cue: CueWithPlaybackRate): number {
+  const rate = cue.playback_rate ?? cue.rate;
+  return Number.isFinite(rate) && (rate ?? 0) > 0 ? rate! : 1;
+}
 
 type NumberMediaIdentityCue = CueSummary & {
   start_time_ms?: number | null;
@@ -67,7 +76,7 @@ function mediaLayoutTree(cues: readonly NumberMediaIdentityCue[]): unknown[] {
     cue.group_mode,
     cue.playlist_loop,
     cue.loop_count,
-    cue.rate ?? null,
+    cue.playback_rate ?? cue.rate ?? null,
     cue.slices?.markers ?? null,
     cue.slices?.play_counts ?? null,
     cue.normalization ? [
@@ -128,7 +137,7 @@ function cueMediaDurationMs(cue: CueSummary): number {
   }
   const fileDuration = cueFileDurationMs(cue);
   const timed = cue as CueSummary & { start_time_ms?: number | null; end_time_ms?: number | null; rate?: number; cached_duration_ms?: number | null };
-  const rate = Number.isFinite(timed.rate) && (timed.rate ?? 0) > 0 ? timed.rate! : 1;
+  const rate = cuePlaybackRate(timed);
   if (timed.start_time_ms == null && timed.end_time_ms == null) {
     return Math.max(0, timed.cached_duration_ms != null ? fileDuration / rate : cue.duration_ms ?? fileDuration);
   }
@@ -216,9 +225,7 @@ function directChildSegments(cue: CueSummary, baseMs: number): NumberAudioSegmen
         endMs: childStart + Math.max(0, duration),
         sourceStartMs: source.startMs,
         sourceEndMs: source.endMs,
-        rate: child.cue_type === "audio" && Number.isFinite((child as CueSummary & { rate?: number }).rate)
-          ? Math.max(0.01, (child as CueSummary & { rate: number }).rate)
-          : 1,
+        rate: child.cue_type === "audio" || child.cue_type === "video" ? cuePlaybackRate(child) : 1,
       });
     } else if (child.cue_type === "group") {
       result.push(...directChildSegments(child, childStart));
@@ -347,8 +354,7 @@ export function numberMasterDuration(cue: NumberCueData): number {
   // summary duration and do not multiply it a second time.
   if (!hasSourceDuration) return cueMediaDurationMs(master);
   const source = cueSourceWindow(master);
-  const rawRate = master.cue_type === "audio" ? (master as CueSummary & { rate?: number }).rate : undefined;
-  const rate = Number.isFinite(rawRate) && (rawRate ?? 0) > 0 ? rawRate! : 1;
+  const rate = master.cue_type === "audio" || master.cue_type === "video" ? cuePlaybackRate(master) : 1;
   const onePass = Math.max(0, source.endMs - source.startMs) / rate;
   // Number's master clock includes finite media repeats. Keep the waveform's
   // source window at one pass; only the timeline duration is multiplied.
@@ -365,22 +371,19 @@ export function numberActionDuration(child: NumberVisualAction, masterDuration: 
   const file = Math.max(0, child.file_duration_ms ?? child.duration_ms ?? child.cached_duration_ms ?? 0);
   const start = Math.max(0, child.start_time_ms ?? 0);
   const end = child.end_time_ms == null ? file : Math.max(start, child.end_time_ms);
-  const rawRate = child.cue_type === "audio" ? (child as NumberVisualAction & { rate?: number }).rate : undefined;
-  const rate = Number.isFinite(rawRate) && (rawRate ?? 0) > 0 ? rawRate! : 1;
+  const rate = child.cue_type === "audio" || child.cue_type === "video" ? cuePlaybackRate(child) : 1;
   return Math.max(0, end - start) / rate;
 }
 
 /** Convert a drag delta on the Number clock to source-file milliseconds. */
 export function numberActionTimelineDeltaToSource(child: NumberVisualAction, timelineDeltaMs: number): number {
-  const rawRate = child.cue_type === "audio" ? (child as NumberVisualAction & { rate?: number }).rate : undefined;
-  const rate = Number.isFinite(rawRate) && (rawRate ?? 0) > 0 ? rawRate! : 1;
+  const rate = child.cue_type === "audio" || child.cue_type === "video" ? cuePlaybackRate(child) : 1;
   return timelineDeltaMs * rate;
 }
 
 /** Convert a source-file delta to the action's displayed Number duration. */
 export function numberActionSourceDeltaToTimeline(child: NumberVisualAction, sourceDeltaMs: number): number {
-  const rawRate = child.cue_type === "audio" ? (child as NumberVisualAction & { rate?: number }).rate : undefined;
-  const rate = Number.isFinite(rawRate) && (rawRate ?? 0) > 0 ? rawRate! : 1;
+  const rate = child.cue_type === "audio" || child.cue_type === "video" ? cuePlaybackRate(child) : 1;
   return sourceDeltaMs / rate;
 }
 
@@ -389,8 +392,7 @@ export function numberActionMaxResizeSpan(child: NumberVisualAction, masterDurat
   if (child.cue_type === "image") return Math.max(0, masterDuration);
   const fileDuration = Math.max(0, child.file_duration_ms ?? child.duration_ms ?? child.cached_duration_ms ?? 0);
   const sourceStart = Math.max(0, child.start_time_ms ?? 0);
-  const rawRate = child.cue_type === "audio" ? (child as NumberVisualAction & { rate?: number }).rate : undefined;
-  const rate = Number.isFinite(rawRate) && (rawRate ?? 0) > 0 ? rawRate! : 1;
+  const rate = child.cue_type === "audio" || child.cue_type === "video" ? cuePlaybackRate(child) : 1;
   return Math.max(0, fileDuration - sourceStart) / rate;
 }
 
@@ -417,6 +419,7 @@ export function numberVisualActions(cue: NumberCueData): NumberVisualAction[] {
       const looped = numberActionLooped(action);
       return {
         ...action,
+        rate: child.cue_type === "audio" || child.cue_type === "video" ? cuePlaybackRate(child) : action.rate,
         looped,
         timeline_start_ms: start,
         // The timeline paints one source pass at a time. Finite repeat counts
@@ -456,6 +459,7 @@ export function numberGroupTimelineActions(
       const end = Math.min(limitMs, looped ? limitMs : childStart + Math.max(0, duration));
       result.push({
         ...action,
+        rate: cuePlaybackRate(child),
         name: `${prefix} · ${child.name}`,
         timeline_start_ms: Math.max(0, childStart),
         timeline_end_ms: Math.max(childStart, end),

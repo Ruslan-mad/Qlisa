@@ -36,6 +36,7 @@ pub(crate) fn clear_decode_failure(cue_id: Uuid) {
 }
 
 pub mod cue_cmds;
+pub mod clicker_cmds;
 pub mod cue_list_cmds;
 pub mod device_cmds;
 pub mod diagnostics_cmds;

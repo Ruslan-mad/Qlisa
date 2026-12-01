@@ -1,11 +1,13 @@
 // Global keyboard shortcut handler, mirroring QLab's key bindings.
 
 import { useEffect, useRef } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { queueCueListPlayheadUpdate } from "../lib/cueListGoQueue";
 import { stopSelectedCueSet } from "../components/CueList/cueListKeyboard";
 import { getSelectedPauseTargets } from "../components/ActiveCues/activeCueModel";
 import { toggleSelectedPauseTargets } from "../components/ActiveCues/selectedPauseToggle";
 import { stepPresentation } from "../lib/commands";
+import { getClickerStatus, type ClickerStatus } from "../lib/clickerCommands";
 import { createPresentationPageKeyHandler, latestActivePresentation } from "../components/Presentation/presentationNavigation";
 
 const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform);
@@ -161,7 +163,29 @@ export function useKeyboardShortcuts(
 ) {
   const lastEscapeRef = useRef<number>(0);
   const lastGoRef = useRef<number>(0);
+  const clickerPageKeysRef = useRef<Set<number>>(new Set());
   const { selectedCueId, selectedCueIds, cues, generalPrefs } = useWorkspaceStore();
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    const apply = (status: ClickerStatus) => {
+      clickerPageKeysRef.current = status.connected && !status.error
+        ? status.binding
+          ? new Set([0x21, 0x22])
+          : new Set([status.previous_vkey, status.next_vkey].filter((key): key is number => key === 0x21 || key === 0x22))
+        : new Set();
+    };
+    void listen<ClickerStatus>("clicker-status-changed", (event) => apply(event.payload))
+      .then((stop) => {
+        if (active) unlisten = stop;
+        else stop();
+        return active ? getClickerStatus() : null;
+      })
+      .then((status) => { if (status) apply(status); })
+      .catch(() => undefined);
+    return () => { active = false; unlisten?.(); };
+  }, []);
 
   useEffect(() => {
     const handler = async (e: KeyboardEvent) => {
@@ -400,7 +424,7 @@ export function useKeyboardShortcuts(
   }, [selectedCueId, selectedCueIds, cues, generalPrefs, onRefresh, onOpenPreferences, onSave, onOpen, onToggleInspector, onGoto, onToggleOutputWindow, onToggleShowMode, onToggleSearch, onNewWorkspace, onSaveAs, onEditRefresh]);
 
   useEffect(() => {
-    const handler = createPresentationPageKeyHandler({
+    const presentationHandler = createPresentationPageKeyHandler({
       getTarget: () => {
         const state = useWorkspaceStore.getState();
         return latestActivePresentation(state.cueCatalog, state.cueStartOrder);
@@ -413,6 +437,14 @@ export function useKeyboardShortcuts(
         window.dispatchEvent(new CustomEvent("inkue:transport-error", { detail: message }));
       },
     });
+    const handler = (event: KeyboardEvent) => {
+      // When the bound clicker uses PgUp/PgDn, its native Raw Input event has
+      // already stepped the current Presentation. Keep the ordinary DOM key
+      // intact, but skip this app-level fallback to avoid a second step.
+      if ((event.key === "PageUp" && clickerPageKeysRef.current.has(0x21))
+        || (event.key === "PageDown" && clickerPageKeysRef.current.has(0x22))) return;
+      presentationHandler(event);
+    };
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
   }, [onRefresh]);

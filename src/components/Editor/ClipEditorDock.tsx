@@ -24,7 +24,7 @@ import { NumberPreviewControls } from "../Inspector/NumberPreview";
 import { MediaPreview } from "../Inspector/MediaThumbnail";
 import { resolveMediaPreviewKind } from "../Inspector/mediaPreviewModel";
 import { useVideoPreviewTransport } from "../Inspector/mediaPreviewTransport";
-import { applyNumberDragSnap, canReuseNumberWaveformAsset, composeGroupWaveform, cueSourceWindow, numberActionDuration, numberActionLooped, numberActionMaxResizeSpan, numberActionTimelineDeltaToSource, numberGroupTimelineActions, numberMasterDuration, numberMediaLayoutSignature, numberMediaSourceSignature, numberSourceSlicesToAction, numberVisualActions, snapNumberTime, type NumberVisualAction } from "./numberTimelineModel";
+import { applyNumberDragSnap, canReuseNumberWaveformAsset, composeGroupWaveform, cuePlaybackRate, cueSourceWindow, numberActionDuration, numberActionLooped, numberActionMaxResizeSpan, numberActionTimelineDeltaToSource, numberGroupTimelineActions, numberMasterDuration, numberMediaLayoutSignature, numberMediaSourceSignature, numberSourceSlicesToAction, numberVisualActions, snapNumberTime, type NumberVisualAction } from "./numberTimelineModel";
 import { useNumberPreviewStore } from "../../stores/numberPreviewStore";
 import { formatDurationMs } from "../CueList/formatDuration";
 import { activeNormalizationMultiplier } from "../Inspector/normalizationModel";
@@ -87,7 +87,7 @@ function cueNormalizationMultiplier(cue: CueSummary): number | null {
     media_source_revision: cue.media_source_revision,
     start_time_ms: cue.start_time_ms ?? null,
     end_time_ms: cue.end_time_ms ?? null,
-    rate: cue.cue_type === "audio" ? (cue as CueSummary & { rate?: number }).rate || 1 : 1,
+    rate: cue.cue_type === "audio" || cue.cue_type === "video" ? cuePlaybackRate(cue) : 1,
   });
 }
 
@@ -138,7 +138,7 @@ function buildNumberTimelineTracks(
       sourceEndMs: Math.max(0, action.end_time_ms ?? action.file_duration_ms ?? action.duration_ms ?? action.cached_duration_ms ?? 0),
       maxDurationMs: numberActionDuration(action, limitMs),
       looped: action.looped,
-      rate: action.cue_type === "audio" ? (action as NumberVisualAction & { rate?: number }).rate ?? 1 : 1,
+      rate: action.cue_type === "audio" || action.cue_type === "video" ? action.rate ?? 1 : 1,
       normalizationMultiplier: cueNormalizationMultiplier(action) ?? undefined,
       readonly: true,
     }));
@@ -147,7 +147,7 @@ function buildNumberTimelineTracks(
   const masterTracks = master?.cue_type === "group"
     ? groupTracks(master, 0, timelineDurationMs, master.name)
     : master
-      ? [{ id: master.id, name: master.name, startMs: 0, endMs: numberMasterDuration(numberCue), sourceStartMs: cueSourceWindow(master).startMs, sourceEndMs: cueSourceWindow(master).endMs, master: true, looped: numberActionLooped(master as NumberVisualAction), rate: master.cue_type === "audio" ? (master as AudioCueData).rate : 1, cueType: master.cue_type as NumberTimelineTrack["cueType"], media: mediaFor(master.id), sourcePath: master.file_path ?? null, sourceRevision: master.media_source_revision ?? null, normalizationMultiplier: cueNormalizationMultiplier(master) ?? undefined }]
+      ? [{ id: master.id, name: master.name, startMs: 0, endMs: numberMasterDuration(numberCue), sourceStartMs: cueSourceWindow(master).startMs, sourceEndMs: cueSourceWindow(master).endMs, master: true, looped: numberActionLooped(master as NumberVisualAction), rate: master.cue_type === "audio" || master.cue_type === "video" ? cuePlaybackRate(master) : 1, cueType: master.cue_type as NumberTimelineTrack["cueType"], media: mediaFor(master.id), sourcePath: master.file_path ?? null, sourceRevision: master.media_source_revision ?? null, normalizationMultiplier: cueNormalizationMultiplier(master) ?? undefined }]
       : [];
   const actionTracks: NumberTimelineTrack[] = [];
   for (const action of actions) {
@@ -164,7 +164,7 @@ function buildNumberTimelineTracks(
       sourceRevision: action.media_source_revision ?? null,
       sourceEndMs: Math.max(sourceStartMs, action.end_time_ms ?? sourceDurationMs),
       maxDurationMs: numberActionMaxResizeSpan(action, timelineDurationMs), looped: action.looped,
-      rate: action.cue_type === "audio" ? (action as NumberVisualAction & { rate?: number }).rate ?? 1 : 1,
+      rate: action.cue_type === "audio" || action.cue_type === "video" ? action.rate ?? 1 : 1,
       normalizationMultiplier: cueNormalizationMultiplier(action) ?? undefined,
     });
   }
@@ -1331,6 +1331,7 @@ export function ClipEditorDock({
                 kind={resolveMediaPreviewKind(isVideo)}
                 startMs={isVideo ? (cue as VideoCueData).start_time_ms ?? 0 : 0}
                 durationMs={timelineDurationMs}
+                playbackRate={isVideo ? (cue as VideoCueData).rate : 1}
                 maxHeight={Math.max(0,
                   CLIP_EDITOR_DOCK_HEIGHT
                   - CLIP_EDITOR_DOCK_BORDER_HEIGHT
@@ -1710,7 +1711,7 @@ function LiveMediaDock({
     }))
     : [], [numberCue, numberAssets, durationMs]);
   const masterSource = masterCue ? cueSourceWindow(masterCue) : { startMs: 0, endMs: 0 };
-  const masterRate = masterCue?.cue_type === "audio" ? (masterCue as AudioCueData).rate : 1;
+  const masterRate = masterCue?.cue_type === "audio" || masterCue?.cue_type === "video" ? cuePlaybackRate(masterCue) : 1;
   const masterLooped = masterCue ? numberActionLooped(masterCue as NumberVisualAction) : false;
   const numberSlices = useMemo(() => numberSourceSlicesToAction(numberMasterSlices,
     masterSource.startMs, masterSource.endMs, masterRate, durationMs, masterLooped),

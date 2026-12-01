@@ -179,6 +179,8 @@ export function NumberPreview({ cue, compact = false }: NumberPreviewProps) {
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !renderAssetUrl || renderItem?.cue_type !== "video" || !itemKey || assetItemKey !== itemKey) return;
+    video.playbackRate = renderItem.rate && Number.isFinite(renderItem.rate) ? renderItem.rate : 1;
+    video.preservesPitch = false;
     const targetSeconds = Math.max(0, sourcePositionMs) / 1000;
     const sync = () => {
       // Do not assign currentTime on every shared-cursor tick. That turns a
@@ -194,7 +196,7 @@ export function NumberPreview({ cue, compact = false }: NumberPreviewProps) {
     if (video.readyState >= HTMLMediaElement.HAVE_METADATA) sync();
     else video.addEventListener("loadedmetadata", sync, { once: true });
     return () => video.removeEventListener("loadedmetadata", sync);
-  }, [renderAssetUrl, renderItem?.id, renderItem?.cue_type, sourcePositionMs, playing, itemKey, assetItemKey]);
+  }, [renderAssetUrl, renderItem?.id, renderItem?.cue_type, renderItem?.rate, sourcePositionMs, playing, itemKey, assetItemKey]);
 
   const handleVideoTimeUpdate = (video: HTMLVideoElement) => {
     if (!renderItem || renderItem.cue_type !== "video") return;
@@ -207,7 +209,8 @@ export function NumberPreview({ cue, compact = false }: NumberPreviewProps) {
     // continue beyond one source pass. Native timeupdate must not reset it.
     if (renderItem.looped) return;
     const timelineStart = Math.max(0, renderItem.timeline_start_ms ?? 0);
-    const next = Math.min(durationMs, timelineStart + Math.max(0, video.currentTime * 1000 - sourceStart));
+    const rate = renderItem.rate && Number.isFinite(renderItem.rate) ? renderItem.rate : 1;
+    const next = Math.min(durationMs, timelineStart + Math.max(0, video.currentTime * 1000 - sourceStart) / rate);
     const state = useNumberPreviewStore.getState();
     if (state.numberId === cue.id && state.playing) state.setPosition(cue.id, next, durationMs);
   };

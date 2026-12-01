@@ -27,7 +27,7 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
   const scopeChoiceRef = useRef<HTMLDivElement>(null);
   const requestRef = useRef<{ id: string; generation: number; kind: "analysis" | "export" } | null>(null);
   const generationRef = useRef(0);
-  const source = { media_source_revision: cue.media_source_revision, start_time_ms: cue.start_time_ms, end_time_ms: cue.end_time_ms, rate: cue.cue_type === "audio" ? (cue as AudioCueData).rate || 1 : 1 };
+  const source = { media_source_revision: cue.media_source_revision, start_time_ms: cue.start_time_ms, end_time_ms: cue.end_time_ms, rate: cue.rate || 1 };
   const sourceKey = JSON.stringify([cue.id, cue.file_path, source.media_source_revision ?? "", source.start_time_ms, source.end_time_ms, source.rate]);
   const sourceKeyRef = useRef(sourceKey);
   sourceKeyRef.current = sourceKey;

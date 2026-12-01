@@ -100,6 +100,9 @@ pub struct CueSummary {
     pub pre_wait_ms: u64,
     pub post_wait_ms: u64,
     pub duration_ms: Option<u64>,
+    /// Playback speed for audio and video cues. Older workspaces omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_rate: Option<f64>,
     /// Assigned file path for media cues, `None` for other cue types.
     pub file_path: Option<String>,
     /// Runtime source fingerprint. This is derived from path, size and mtime;
@@ -780,6 +783,8 @@ fn summarise(
         loop_count: matches!(cue.cue_type(), CueType::Audio | CueType::Video)
             .then(|| cue.serialize().get("loop_count").and_then(serde_json::Value::as_u64).map(|value| value as u32))
             .flatten(),
+        playback_rate: matches!(cue.cue_type(), CueType::Audio | CueType::Video)
+            .then(|| cue.serialize().get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0)),
         visual_output_ids: visual_output_ids_for_cue(cue),
         id: cue.id().to_string(),
         cue_type: cue.cue_type(),
@@ -1475,6 +1480,7 @@ fn rebuild_key_allowed_for_type(key: &str, cue_type: CueType) -> bool {
                     "start_time_ms"
                         | "end_time_ms"
                         | "loop_count"
+                        | "rate"
                         | "hold_last_frame"
                         | "output_id"
                         | "output_ids"
@@ -2190,7 +2196,7 @@ fn validate_normalization_source_profile(
         .ok_or("STALE_SOURCE: media file is missing")?;
     let start_ms = json.get("start_time_ms").and_then(serde_json::Value::as_u64);
     let end_ms = json.get("end_time_ms").and_then(serde_json::Value::as_u64);
-    let rate = if cue.cue_type() == CueType::Audio { json.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0) } else { 1.0 };
+    let rate = if matches!(cue.cue_type(), CueType::Audio | CueType::Video) { json.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0) } else { 1.0 };
     if !profile.matches_clip(&revision, start_ms, end_ms, rate) {
         return Err("STALE_SOURCE: normalization was measured for a different media source, trim, or rate".into());
     }
@@ -2269,6 +2275,12 @@ fn prepare_bulk_update(
             return Err(format!("{key} is not supported for {} cue", cue.cue_type()));
         } else {
             validate_rebuild_bulk_value(key, value)?;
+            if key == "rate" && cue.cue_type() == CueType::Video {
+                let rate = value.as_f64().unwrap_or_default();
+                if !(0.5..=2.0).contains(&rate) {
+                    return Err("video rate must be between 0.5 and 2".to_string());
+                }
+            }
         }
         json_object.insert(key.clone(), value.clone());
     }
@@ -5625,7 +5637,7 @@ fn preview_source_from_parts(
         serde_json::from_value::<crate::cue::normalization::NormalizationProfile>(value.clone()).ok());
     let normalization_gain = crate::cue::normalization::current_gain(
         normalization_profile.as_ref(), file_path.as_deref(), project_dir,
-        trim_start_ms, trim_end_ms, if cue_type == CueType::Audio { rate_f64 } else { 1.0 },
+        trim_start_ms, trim_end_ms, if matches!(cue_type, CueType::Audio | CueType::Video) { rate_f64 } else { 1.0 },
     );
     let (samples, channels, sample_rate) = match decoded {
         Some((samples, channels, sample_rate, _)) => (samples, channels, sample_rate),
@@ -5725,7 +5737,7 @@ fn streaming_preview_voice(
         normalization_profile.as_ref(), Some(&path), project_dir.as_deref(),
         json.get("start_time_ms").and_then(serde_json::Value::as_u64),
         json.get("end_time_ms").and_then(serde_json::Value::as_u64),
-        if cue_type == CueType::Audio { json.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0) } else { 1.0 },
+        if matches!(cue_type, CueType::Audio | CueType::Video) { json.get("rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0) } else { 1.0 },
     );
     let info = match crate::cue::media_decode::probe_audio_track(&path) {
         Ok(Some(info)) => info,

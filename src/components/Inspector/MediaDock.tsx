@@ -134,6 +134,7 @@ export function MediaDock({
                     kind={resolveMediaPreviewKind(mediaType === "video")}
                     startMs={visualCue?.start_time_ms ?? 0}
                     durationMs={Math.max(0, mediaEnd)}
+                    playbackRate={mediaType === "video" ? (currentCueData as VideoCueData).rate ?? 1 : 1}
                     maxHeight={150}
                   /> : null}
                 {fileKind && <div style={fileRow}>

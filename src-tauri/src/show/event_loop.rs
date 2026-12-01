@@ -171,6 +171,8 @@ pub fn run(
     preview_session: Arc<Mutex<Option<PreviewSession>>>,
     tc_rx: Option<crossbeam_channel::Receiver<TcEvent>>,
     midi_listener: Arc<Mutex<Option<Arc<crate::engine::midi_trigger::MidiTriggerListener>>>>,
+    cue_start_order: Arc<Mutex<HashMap<CueId, u64>>>,
+    cue_start_order_counter: Arc<std::sync::atomic::AtomicU64>,
 ) {
     // Spawn a dedicated thread that refreshes the OSD timer overlay at ~60 fps.
     // This is independent of the main 30 fps tick so the millisecond display
@@ -186,6 +188,8 @@ pub fn run(
 
     // Maps a completed cue's ID to the deadline and the ID of its cue list.
     let mut pending_continuations: HashMap<CueId, PendingContinuation> = HashMap::new();
+    let mut pending_crossfade_completed: std::collections::HashSet<CueId> =
+        std::collections::HashSet::new();
     let mut recent_audio_transport: VecDeque<RecentAudioTransport> = VecDeque::with_capacity(32);
     // Last TC position seen — for the TC dispatcher monotone guard.
     let mut prev_tc_frame: Option<u64> = None;
@@ -221,8 +225,11 @@ pub fn run(
             &preview_session,
             tc_rx.as_ref(),
             &midi_listener,
+            &cue_start_order,
+            &cue_start_order_counter,
             &mut prev_tc_frame,
             &mut pending_continuations,
+            &mut pending_crossfade_completed,
             &mut recent_audio_transport,
             &mut prev_group_state,
             &mut prev_running_cues,
@@ -619,8 +626,11 @@ fn tick(
     preview_session: &Arc<Mutex<Option<PreviewSession>>>,
     tc_rx: Option<&crossbeam_channel::Receiver<TcEvent>>,
     midi_listener: &Arc<Mutex<Option<Arc<crate::engine::midi_trigger::MidiTriggerListener>>>>,
+    cue_start_order: &Arc<Mutex<HashMap<CueId, u64>>>,
+    cue_start_order_counter: &Arc<std::sync::atomic::AtomicU64>,
     prev_tc_frame: &mut Option<u64>,
     pending_continuations: &mut HashMap<CueId, PendingContinuation>,
+    pending_crossfade_completed: &mut std::collections::HashSet<CueId>,
     recent_audio_transport: &mut VecDeque<RecentAudioTransport>,
     prev_group_state: &mut HashMap<CueId, (Option<CueId>, bool)>,
     prev_running_cues: &mut Vec<CueId>,
@@ -937,6 +947,15 @@ fn tick(
                     output_engine.gc_voice(voice_id);
                 }
             }
+            OutputStatus::CrossfadeCompleted { voice_id } => {
+                // This was an explicit replacement by a new visual cue. Keep
+                // it separate from natural EOF so the outgoing cue can reset
+                // without firing its Continue / Auto-Follow action.
+                if !output_engine.is_voice_playing(voice_id) {
+                    pending_crossfade_completed.insert(voice_id);
+                    output_engine.gc_voice(voice_id);
+                }
+            }
             OutputStatus::Duration {
                 voice_id,
                 duration_ms,
@@ -976,6 +995,10 @@ fn tick(
         Ok(w) => w,
         Err(_) => return,
     };
+    // Statuses arrive before the workspace lock. Keep these across skipped
+    // ticks, then consume them only after a tick can update the cue state.
+    let crossfade_completed_voice_ids: Vec<CueId> =
+        std::mem::take(pending_crossfade_completed).into_iter().collect();
 
     let playheads_before: Vec<(uuid::Uuid, Option<CueId>)> = ws.cue_lists
         .iter().map(|list| (list.id, list.playhead_cue_id)).collect();
@@ -1255,8 +1278,12 @@ fn tick(
             );
 
             let current_playhead = cl.playhead_cue_id;
+            let mut replaced_cues = Vec::new();
             for cue in cl.cues.iter_mut() {
-                if cue.state() != CueState::Running {
+                let crossfade_done = cue
+                    .playing_voice_id()
+                    .is_some_and(|voice| crossfade_completed_voice_ids.contains(&voice));
+                if cue.state() != CueState::Running && !crossfade_done {
                     continue;
                 }
                 let time_done = cue
@@ -1264,7 +1291,7 @@ fn tick(
                     .map(|d| cue.action_elapsed() >= d)
                     .unwrap_or(false);
                 let group_done = cue.is_complete();
-                let cue_done = should_complete_cue(
+                let cue_done = crossfade_done || should_complete_cue(
                     cue.playing_voice_id(),
                     &completed_voice_ids,
                     time_done,
@@ -1279,19 +1306,31 @@ fn tick(
                             number_finish_starts.push((id, targets));
                         }
                     }
-                    let cm = cue.continue_mode();
+                    let cm = if crossfade_done {
+                        replaced_cues.push(id);
+                        ContinueMode::DoNotContinue
+                    } else {
+                        cue.continue_mode()
+                    };
                     let pw = cue.post_wait();
                     let auto_continue_remaining = (cm == ContinueMode::AutoContinue)
                         .then(|| pw.saturating_sub(cue.auto_continue_elapsed()));
                     if cue.holds_playhead() && current_playhead == Some(id) {
                         advance_playhead_ids.push(id);
                     }
-                    let _ = cue.complete_naturally();
+                    if crossfade_done {
+                        let _ = cue.reset();
+                    } else {
+                        let _ = cue.complete_naturally();
+                    }
                     if let Some(remaining) = auto_continue_remaining {
                         completed_auto_continue.push((id, remaining));
                     }
                     newly_completed.push((id, cm, pw));
                 }
+            }
+            for id in replaced_cues {
+                cl.remove_continuation_plan(id);
             }
         }
 
@@ -1725,6 +1764,18 @@ fn tick(
     // `triggered` also includes command targets whose state was changed by
     // Pause / Reset / Arm. Fire history uses the transport's exact GO targets.
     for cue_id in &all_go_fired {
+        let order = cue_start_order_counter
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |value| Some(value.saturating_add(1)),
+            )
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        if let Ok(mut orders) = cue_start_order.lock() {
+            if orders.len() > 4096 { orders.clear(); }
+            orders.insert(*cue_id, order);
+        }
         let _ = handle.emit("cue-fired", serde_json::json!({ "cue_id": cue_id }));
     }
 

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::cue::types::PresentationVideoLayout;
+use super::color_correction::ColorCorrection;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -184,6 +185,9 @@ pub struct LayerStyle {
     /// Cue deserializers supply a type-specific default when this is absent.
     #[serde(default)]
     pub black_bars: bool,
+    /// Optional per-layer color transform. Absent and disabled are neutral.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_correction: Option<ColorCorrection>,
 }
 
 /// Runtime-only ordering context for one visual start. A Number supplies a
@@ -212,6 +216,7 @@ impl Default for LayerStyle {
             opacity: 1.0,
             blend_mode: super::blend::BlendMode::Normal,
             black_bars: false,
+            color_correction: None,
         }
     }
 }
@@ -376,8 +381,13 @@ impl TestPattern {
 /// Everything [`super::OutputEngine::show_content`] needs to display one piece
 /// of content (video or image) on the output window.
 pub struct ContentRequest<'a> {
+    /// Absent for sources that cannot participate in automatic transitions.
+    pub crossfade: Option<VisualCrossfade>,
     pub file_path: &'a Path,
     pub is_image: bool,
+    /// mpv playback speed multiplier. Always applied per load to prevent a
+    /// pooled slot from inheriting the previous cue's speed.
+    pub playback_rate: f64,
     /// Visual fade-from-black duration when the first frame is revealed.
     pub fade_in_ms: u32,
     /// Extra loop repetitions (0 = play once, `u32::MAX` = infinite).
@@ -430,11 +440,28 @@ pub struct ContentRequest<'a> {
 // OutputStatus
 // ---------------------------------------------------------------------------
 
-/// Status events produced by the mpv event thread.
+/// Authored visual transition durations in milliseconds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VisualCrossfade {
+    pub in_ms: u32,
+    pub out_ms: u32,
+}
+
+impl VisualCrossfade {
+    pub fn from_json(value: &serde_json::Value) -> Self {
+        let duration = |key| value.get(key).and_then(serde_json::Value::as_u64)
+            .unwrap_or(0).min(60_000) as u32;
+        Self { in_ms: duration("crossfade_in_ms"), out_ms: duration("crossfade_out_ms") }
+    }
+}
+
+/// Status events produced by the output engine.
 #[derive(Debug, Clone)]
 pub enum OutputStatus {
     /// Playback reached its natural end.
     Completed { voice_id: VoiceId },
+    /// A replacement cue retired this voice without firing Continue.
+    CrossfadeCompleted { voice_id: VoiceId },
     /// File metadata loaded; total duration is now known.
     Duration { voice_id: VoiceId, duration_ms: u64 },
     /// A playback error occurred inside mpv.
@@ -647,6 +674,7 @@ mod tests {
             opacity: 0.35,
             blend_mode: super::super::blend::BlendMode::Screen,
             black_bars: true,
+            color_correction: None,
         };
         let json = serde_json::to_value(s).unwrap();
         assert_eq!(json["blend_mode"], "screen");

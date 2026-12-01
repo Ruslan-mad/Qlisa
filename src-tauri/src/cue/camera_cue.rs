@@ -495,8 +495,10 @@ impl CameraCue {
         let url = std::path::PathBuf::from(self.source.mpv_url()?);
         let voice_id = context.output_engine.show_content_multi_with_geometry(
             ContentRequest {
+                crossfade: None,
                 file_path: &url,
                 is_image: false,
+                playback_rate: 1.0,
                 fade_in_ms,
                 loop_count: 0,
                 initial_seek_action_ms: None,

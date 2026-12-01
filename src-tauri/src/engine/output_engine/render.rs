@@ -59,6 +59,7 @@ use winit::window::{Fullscreen, Window, WindowAttributes, WindowId, WindowLevel}
 
 use super::fade;
 use super::slot;
+use super::color_correction::ColorCorrection;
 use super::types::{LayerOrderKey, LayerStyle, MpvCtx, VideoGeometry};
 use super::PipelineState;
 use super::VoiceId;
@@ -2162,6 +2163,7 @@ fn render_thread_main(
             layer_key: LayerOrderKey,
             opacity: f32,
             blend_mode: i32,
+            color_correction: ColorCorrection,
             geometry: VideoGeometry,
             source_aspect: f32,
             source_rotation: u32,
@@ -2187,6 +2189,7 @@ fn render_thread_main(
                 voice,
                 layer_key,
                 blend_mode,
+                color_correction,
                 geometry,
                 source_aspect,
                 source_rotation,
@@ -2196,6 +2199,7 @@ fn render_thread_main(
                     st.voice_id,
                     st.layer_key,
                     st.blend_mode.shader_id(),
+                    st.color_correction,
                     st.geometry,
                     st.source_aspect as f32,
                     st.source_rotation,
@@ -2217,6 +2221,7 @@ fn render_thread_main(
                 layer_key,
                 opacity,
                 blend_mode,
+                color_correction,
                 geometry,
                 source_aspect,
                 source_rotation,
@@ -2556,6 +2561,7 @@ fn render_thread_main(
                     staging.tex,
                     external.blend_mode,
                     external.opacity,
+                    ColorCorrection::default(),
                     false,
                     None,
                     None,
@@ -2591,6 +2597,7 @@ fn render_thread_main(
                     layer_t.tex,
                     layer.blend_mode,
                     layer.opacity,
+                    layer.color_correction,
                     true,
                     crop_mask,
                     layer
@@ -2616,6 +2623,7 @@ fn render_thread_main(
                         t.tex,
                         0,
                         1.0,
+                        ColorCorrection::default(),
                         true,
                         None,
                         None,
@@ -3720,6 +3728,8 @@ uniform sampler2D u_layer;
 uniform int   u_blend_mode;
 uniform int   u_layer_premultiplied;
 uniform float u_opacity;
+uniform vec4  u_color_tones; // shadows, midtones, highlights, contrast (-1..1)
+uniform vec2  u_color_saturation_brightness;
 uniform int   u_crop_enabled;
 uniform vec4  u_crop;
 uniform vec2  u_crop_pan;
@@ -3775,6 +3785,13 @@ void main() {{
     // blend_channel and the source-over equations below use straight RGB.
     // External frame layers use their own upload contract and leave this off.
     if (u_layer_premultiplied != 0 && s.a > 0.0) s.rgb /= s.a;
+    if ((any(greaterThan(abs(u_color_tones), vec4(0.00001)))
+         || any(greaterThan(abs(u_color_saturation_brightness), vec2(0.00001))))
+         && s.a > 0.0) {{
+        s.rgb = cc_apply(s.rgb, u_color_tones.x, u_color_tones.y,
+                         u_color_tones.z, u_color_tones.w,
+                         u_color_saturation_brightness.x, u_color_saturation_brightness.y);
+    }}
     float sa = clamp(s.a * u_opacity, 0.0, 1.0);
     float ao = sa + b.a * (1.0 - sa);
     vec3 rgb = vec3(0.0);
@@ -3786,7 +3803,7 @@ void main() {{
     color = vec4(rgb, ao);
 }}
 "#,
-        super::blend::GLSL_BLEND_FN,
+        format!("{}\n{}", super::blend::GLSL_BLEND_FN, ColorCorrection::GLSL_APPLY),
     );
     build_program(gl, VERT, &frag, "composite")
 }
@@ -3944,6 +3961,7 @@ fn draw_composite_pass(
     layer_tex: glow::Texture,
     blend_mode: i32,
     opacity: f32,
+    color_correction: ColorCorrection,
     layer_premultiplied: bool,
     crop_mask: Option<CropMask>,
     presentation_rect: Option<[f32; 4]>,
@@ -3974,6 +3992,24 @@ fn draw_composite_pass(
         }
         if let Some(loc) = gl.get_uniform_location(program, "u_opacity") {
             gl.uniform_1_f32(Some(&loc), opacity);
+        }
+        let correction = color_correction.clamped();
+        let correction = if correction.is_neutral() {
+            ColorCorrection::default()
+        } else {
+            correction
+        };
+        if let Some(loc) = gl.get_uniform_location(program, "u_color_tones") {
+            gl.uniform_4_f32(
+                Some(&loc),
+                correction.shadows / 100.0,
+                correction.midtones / 100.0,
+                correction.highlights / 100.0,
+                correction.contrast / 100.0,
+            );
+        }
+        if let Some(loc) = gl.get_uniform_location(program, "u_color_saturation_brightness") {
+            gl.uniform_2_f32(Some(&loc), correction.saturation / 100.0, correction.brightness / 100.0);
         }
         if let Some(loc) = gl.get_uniform_location(program, "u_crop_enabled") {
             gl.uniform_1_i32(Some(&loc), i32::from(crop_mask.is_some()));

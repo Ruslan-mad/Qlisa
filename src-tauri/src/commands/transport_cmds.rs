@@ -204,6 +204,7 @@ pub fn go(state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<Go
     let result = transport.go_in_workspace(&mut ws.cue_lists, active_index).map_err(|e| e.to_string())?;
 
     for id in &result.fired {
+        state.record_cue_fired(*id);
         let _ = app_handle.emit("cue-fired", serde_json::json!({ "cue_id": id }));
     }
 
@@ -264,6 +265,7 @@ pub fn go_cue(
     let result = transport.go_by_id_in_workspace(&mut ws.cue_lists, &id).map_err(|e| e.to_string())?;
 
     for fired_id in &result.fired {
+        state.record_cue_fired(*fired_id);
         let _ = app_handle.emit("cue-fired", serde_json::json!({ "cue_id": fired_id }));
     }
 
@@ -290,6 +292,32 @@ pub fn step_presentation(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let id: uuid::Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
+    step_presentation_by_id(&app_handle, &state, id, &direction)
+}
+
+/// Background clicker entry point. Resolve the latest live Presentation from
+/// the authoritative Rust workspace, then use the same transport operation as
+/// the explicit inspector/Live controls.
+pub(crate) fn step_latest_active_presentation(
+    app_handle: &tauri::AppHandle,
+    state: &AppState,
+    direction: &str,
+) -> Result<(), String> {
+    let id = {
+        let ws = state.workspace.lock().map_err(|error| error.to_string())?;
+        let mut order = state.cue_start_order.lock().map_err(|error| error.to_string())?;
+        latest_active_presentation_id(&ws, &mut order)
+    };
+    let Some(id) = id else { return Ok(()); };
+    step_presentation_by_id(app_handle, state, id, direction)
+}
+
+fn step_presentation_by_id(
+    app_handle: &tauri::AppHandle,
+    state: &AppState,
+    id: uuid::Uuid,
+    direction: &str,
+) -> Result<(), String> {
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
     let stop_fade_ms = ws.preferences.audio.default_fade_out_ms;
     let context = make_context_from_workspace(&state, &ws, stop_fade_ms);
@@ -309,11 +337,54 @@ pub fn step_presentation(
     let after_states = workspace_cue_states(&ws.cue_lists);
 
     for fired_id in &fired {
+        state.record_cue_fired(*fired_id);
         let _ = app_handle.emit("cue-fired", serde_json::json!({ "cue_id": fired_id }));
     }
     emit_workspace_state_changes(&app_handle, &before_states, &after_states);
     let _ = app_handle.emit("cue-list-refresh", serde_json::json!({}));
     Ok(())
+}
+
+fn latest_active_presentation_id(
+    workspace: &Workspace,
+    order: &mut std::collections::HashMap<uuid::Uuid, u64>,
+) -> Option<uuid::Uuid> {
+    fn walk(
+        cues: &[Box<dyn Cue>],
+        inherited_background: bool,
+        order: &std::collections::HashMap<uuid::Uuid, u64>,
+        live_ids: &mut std::collections::HashSet<uuid::Uuid>,
+        candidates: &mut Vec<(u64, usize, uuid::Uuid)>,
+        position: &mut usize,
+    ) {
+        for cue in cues {
+            let id = cue.id();
+            live_ids.insert(id);
+            let background = inherited_background || cue.background_screensaver();
+            if cue.cue_type() == CueType::Presentation
+                && matches!(cue.state(), CueState::Running | CueState::Paused)
+                && cue.presentation_current_child_id().is_some()
+                && !background
+            {
+                candidates.push((order.get(&id).copied().unwrap_or_default(), *position, id));
+            }
+            *position += 1;
+            if let Some(children) = cue.child_cues() {
+                walk(children, background, order, live_ids, candidates, position);
+            }
+        }
+    }
+
+    let mut live_ids = std::collections::HashSet::new();
+    let mut candidates = Vec::new();
+    let mut position = 0;
+    for list in &workspace.cue_lists {
+        walk(&list.cues, false, order, &mut live_ids, &mut candidates, &mut position);
+    }
+    // Drop old project IDs so deleted cues and replaced workspaces cannot
+    // influence the tie-break or grow this runtime-only map without bound.
+    order.retain(|id, _| live_ids.contains(id));
+    candidates.into_iter().max_by_key(|(started, position, _)| (*started, *position)).map(|(_, _, id)| id)
 }
 
 /// Stop all running cues with a soft fade-out.

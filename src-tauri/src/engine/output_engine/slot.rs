@@ -29,6 +29,7 @@ use crate::engine::network_io::redact_srt_diagnostic;
 use crate::engine::AudioEngine;
 
 use super::blend::BlendMode;
+use super::color_correction::ColorCorrection;
 use super::types::{LayerOrder, LayerOrderKey, LayerStyle, MpvCtx, OutputStatus, VideoGeometry, VoiceId};
 use super::{cs, get_prop_i64, opt_str};
 use crossbeam_channel::Sender;
@@ -256,6 +257,10 @@ pub(super) struct SlotState {
     /// Number start order so a late child is not mistaken for an old slot.
     pub last_order_seq: u64,
     pub blend_mode: BlendMode,
+    pub color_correction: ColorCorrection,
+    pub crossfade_out_ms: Option<u32>,
+    pub crossfade_deferred: bool,
+    pub crossfade_ready: bool,
     /// The cue's base opacity; the animation multiplies against it.
     pub base_opacity: f32,
     /// Runtime opacity animation (0 → base on reveal, → 0 on stop).
@@ -284,6 +289,7 @@ pub(super) struct SlotState {
     pub reveal_after_seek_ms: Option<u64>,
     pub source_start_ms: Option<u64>,
     pub source_end_ms: Option<u64>,
+    pub playback_rate: f64,
     pub loop_count: u32,
     /// Preloaded (Load Cue): the file is open and frame 0 is decoded, but the
     /// reveal is **held back** until the cue is actually started. Both the
@@ -326,8 +332,12 @@ impl SlotState {
             layer_key: LayerOrderKey::default(),
             last_order_seq: 0,
             blend_mode: BlendMode::Normal,
+            color_correction: ColorCorrection::default(),
             base_opacity: 1.0,
             anim: OpacityAnim::resting(0.0),
+            crossfade_out_ms: None,
+            crossfade_deferred: false,
+            crossfade_ready: false,
             pending_reveal: None,
             reveal_deadline: None,
             pending_seek_ms: None,
@@ -337,6 +347,7 @@ impl SlotState {
             reveal_after_seek_ms: None,
             source_start_ms: None,
             source_end_ms: None,
+            playback_rate: 1.0,
             loop_count: 0,
             preloaded: false,
             pending_unload: false,
@@ -766,7 +777,10 @@ pub(super) struct SlotLoad {
     pub audio_voice_id: Option<VoiceId>,
     pub url: String,
     pub is_image: bool,
+    pub playback_rate: f64,
     pub fade_in_ms: u32,
+    pub crossfade_out_ms: Option<u32>,
+    pub defer_crossfade: bool,
     pub loop_count: u32,
     pub initial_seek_action_ms: Option<u64>,
     pub start_ms: Option<u64>,
@@ -846,6 +860,11 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
     if !slot.accepts_mpv_calls() {
         return;
     }
+    let playback_rate = if load.playback_rate.is_finite() {
+        load.playback_rate.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
     let lib = &slot.lib;
     let ctx = slot.mpv_ctx.0;
     set_background_color(lib, ctx, load.layer_style.black_bars);
@@ -868,6 +887,7 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
         );
         st.last_order_seq = load.layer_order.child_order;
         st.blend_mode = load.layer_style.blend_mode;
+        st.color_correction = load.layer_style.color_correction.unwrap_or_default().clamped();
         st.base_opacity = load.layer_style.opacity.clamp(0.0, 1.0) as f32;
         st.pending_unload = false;
         st.pending_seek_ms = None;
@@ -877,6 +897,7 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
         st.reveal_after_seek_ms = None;
         st.source_start_ms = load.start_ms;
         st.source_end_ms = load.end_ms;
+        st.playback_rate = playback_rate;
         st.loop_count = load.loop_count;
         st.hold_last_frame = load.hold_last_frame;
         st.slice_plan = if load.slices.is_empty() {
@@ -889,6 +910,9 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
             })
         };
         st.preloaded = load.preload;
+        st.crossfade_out_ms = load.crossfade_out_ms;
+        st.crossfade_deferred = load.defer_crossfade;
+        st.crossfade_ready = false;
         if load.preload {
             // Preload: decode into the slot but keep it dark and paused. The
             // reveal is armed here and released by `start_preloaded`, so an
@@ -897,7 +921,7 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
             st.anim.set(0.0);
             st.pending_reveal = Some(load.fade_in_ms);
             st.reveal_deadline = None;
-        } else if load.is_image {
+        } else if load.is_image && !load.defer_crossfade {
             // Images decode near-instantly: start the reveal fade right away.
             st.pending_reveal = None;
             st.reveal_deadline = None;
@@ -927,7 +951,9 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
         };
         (lib.mpv_set_property_string)(ctx, cs("keep-open").as_ptr(), cs(keep_open).as_ptr());
 
-        let mut opts: Vec<String> = vec!["audio=no".to_string()];
+        // Set speed per load, including 1x, because pooled mpv slots otherwise
+        // retain the previous cue's speed.
+        let mut opts: Vec<String> = vec!["audio=no".to_string(), format!("speed={playback_rate:.3}")];
         if load.is_image {
             let duration_val = load
                 .display_duration_ms
@@ -943,7 +969,7 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
             // A preloaded image stays paused like a video: its display
             // duration must start counting when the cue is started, not when
             // it was loaded.
-            let pause = if load.preload { "yes" } else { "no" };
+            let pause = if load.preload || load.defer_crossfade { "yes" } else { "no" };
             (lib.mpv_set_property_string)(ctx, cs("pause").as_ptr(), cs(pause).as_ptr());
         } else {
             if let Some(start) = load.start_ms {
@@ -1113,17 +1139,17 @@ pub(super) fn action_seek_file_ms(
     action_ms: u64,
     source_duration_ms: u64,
 ) -> u64 {
-    let (start_ms, end_ms, loop_count) = slot
+    let (start_ms, end_ms, playback_rate, loop_count) = slot
         .state
         .lock()
-        .map(|state| (state.source_start_ms, state.source_end_ms, state.loop_count))
-        .unwrap_or((None, None, 0));
+        .map(|state| (state.source_start_ms, state.source_end_ms, state.playback_rate, state.loop_count))
+        .unwrap_or((None, None, 1.0, 0));
     let file_ms = crate::cue::traits::media_position_from_action_ms(
         std::time::Duration::from_millis(action_ms),
         Some(std::time::Duration::from_millis(source_duration_ms)),
         start_ms.map(std::time::Duration::from_millis),
         end_ms.map(std::time::Duration::from_millis),
-        1.0,
+        playback_rate,
         loop_count,
     );
     file_ms
@@ -1203,7 +1229,7 @@ pub(super) fn tick_slot(slot: &Arc<VideoSlot>) -> (f32, bool) {
         match (st.pending_reveal, st.reveal_deadline) {
             // A preloaded slot is *meant* to sit there dark and paused, so the
             // watchdog must never drag it on screen.
-            _ if st.preloaded => false,
+            _ if st.preloaded || st.crossfade_deferred => false,
             (Some(_), Some(deadline)) if Instant::now() >= deadline => {
                 st.reveal_deadline = None;
                 true
@@ -1294,6 +1320,11 @@ fn reveal(slot: &Arc<VideoSlot>) {
         let Ok(mut st) = slot.state.lock() else {
             return;
         };
+        if st.crossfade_deferred && st.pending_reveal.is_some() {
+            st.crossfade_ready = st.file_loaded;
+            st.reveal_deadline = None;
+            return;
+        }
         let Some(fade) = st.pending_reveal.take() else {
             return;
         };
@@ -1322,6 +1353,31 @@ fn reveal(slot: &Arc<VideoSlot>) {
 // Live property updates
 // ---------------------------------------------------------------------------
 
+pub(super) fn fade_crossfade_out(slot: &Arc<VideoSlot>, voice: VoiceId, duration_ms: u32) {
+    if let Ok(mut state) = slot.state.lock() {
+        if state.voice_id == Some(voice) && !state.pending_unload {
+            state.anim.animate_to(0.0, duration_ms);
+        }
+    }
+    slot.wake();
+}
+
+pub(super) fn reveal_crossfade(slot: &Arc<VideoSlot>, voice: VoiceId, fade_ms: Option<u32>) {
+    if let Ok(mut state) = slot.state.lock() {
+        if state.voice_id != Some(voice) || !state.crossfade_deferred {
+            return;
+        }
+        state.crossfade_deferred = false;
+        if let Some(duration) = fade_ms {
+            state.pending_reveal = Some(duration);
+        } else if !state.crossfade_ready {
+            // Let the regular first-frame event or its watchdog reveal it later.
+            return;
+        }
+    }
+    reveal(slot);
+}
+
 /// Live-apply a cue's LayerStyle edit (opacity edits retarget the animation
 /// so a running fade is not fought).
 pub(super) fn set_layer_style(slot: &Arc<VideoSlot>, style: &LayerStyle) {
@@ -1330,6 +1386,7 @@ pub(super) fn set_layer_style(slot: &Arc<VideoSlot>, style: &LayerStyle) {
     }
     if let Ok(mut st) = slot.state.lock() {
         st.blend_mode = style.blend_mode;
+        st.color_correction = style.color_correction.unwrap_or_default().clamped();
         let new_base = style.opacity.clamp(0.0, 1.0) as f32;
         // Re-key only the authored band; request/group order stays stable.
         st.layer_key = resolve_layer_order_key(

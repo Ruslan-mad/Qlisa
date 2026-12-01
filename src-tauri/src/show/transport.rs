@@ -745,6 +745,9 @@ impl Transport {
                 let mut target_started = false;
                 let mut target_generation_before = None;
                 let target_protected = id_is_background_protected(&cue_lists[target_index].cues, target_id, false);
+                let nested_context = cue_lists[target_index].get(&target_id).is_none()
+                    .then(|| self.context.for_visual_child(None));
+                let target_context = nested_context.as_ref().unwrap_or(&self.context);
                 if let Some(target) = cue_lists[target_index].get_mut_recursive(&target_id) {
                     match action {
                         ControlAction::Start
@@ -754,7 +757,7 @@ impl Transport {
                                 && !cue_has_descendant(&*target, cue_id) =>
                         {
                             target_generation_before = Some(target.play_generation());
-                            if target.go(&self.context).is_ok() {
+                            if target.go(target_context).is_ok() {
                                 target_started = true;
                                 result.started_targets.insert(target_id);
                                 nested_fired.extend(target.take_fired_cue_ids());
@@ -1233,10 +1236,13 @@ impl Transport {
             if !seen.insert(target_id) || source_descendants.contains(&target_id) {
                 continue;
             }
+            let nested_context = cue_list.get(&target_id).is_none()
+                .then(|| self.context.for_visual_child(None));
+            let target_context = nested_context.as_ref().unwrap_or(&self.context);
             let started = if let Some(target) = cue_list.get_mut_recursive(&target_id) {
                 if target.is_disabled() || target.is_running() || target.is_paused() {
                     false
-                } else if target.go(&self.context).is_ok() {
+                } else if target.go(target_context).is_ok() {
                     fired.push(target_id);
                     fired.extend(target.take_fired_cue_ids());
                     true
@@ -1313,8 +1319,11 @@ impl Transport {
                 .map(|target| (target.play_generation(), !target.is_disabled() && !target.is_running() && !target.is_paused())) else { continue; };
             if !allowed { continue; }
             let mut nested = Vec::new();
+            let nested_context = cue_lists[index].get(&id).is_none()
+                .then(|| self.context.for_visual_child(None));
+            let target_context = nested_context.as_ref().unwrap_or(&self.context);
             let started = if let Some(target) = cue_lists[index].get_mut_recursive(&id) {
-                if target.go(&self.context).is_ok() { nested.extend(target.take_fired_cue_ids()); true } else { false }
+                if target.go(target_context).is_ok() { nested.extend(target.take_fired_cue_ids()); true } else { false }
             } else { false };
             if started {
                 let continuation = cue_lists[index].get_recursive(&id).and_then(|target| {

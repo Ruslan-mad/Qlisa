@@ -73,6 +73,7 @@ pub struct CueContext {
     /// Runtime-only visual ordering anchor inherited by descendants of one
     /// Number run. `None` keeps ordinary cues and Groups ungrouped.
     visual_group_order: Option<u64>,
+    pub(crate) visual_crossfade_allowed: bool,
     /// Browser cues report actual shared-surface starts for transport
     /// ownership reconciliation, including nested Group children.
     browser_starts: Arc<Mutex<Vec<uuid::Uuid>>>,
@@ -112,6 +113,7 @@ impl CueContext {
             audio_buffer_size,
             media_project_dir: None,
             visual_group_order: None,
+            visual_crossfade_allowed: true,
             browser_starts: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -211,6 +213,13 @@ impl CueContext {
 
     pub fn visual_group_order(&self) -> Option<u64> {
         self.visual_group_order
+    }
+
+    pub(crate) fn for_visual_child(&self, group_order: Option<u64>) -> Self {
+        let mut child = self.clone();
+        child.visual_crossfade_allowed = false;
+        child.visual_group_order = group_order.or(self.visual_group_order);
+        child
     }
 
     pub fn with_visual_group_order(&self, order: u64) -> Self {

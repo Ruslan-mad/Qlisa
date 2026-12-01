@@ -27,6 +27,16 @@ describe("numberTimelineModel", () => {
     expect(numberSourceSlicesToAction({ markers: [3000], play_counts: [1, 1] }, 2000, 4000, 2, duration, true).markers)
       .toEqual([500, 1500]);
   });
+  it("reads playback_rate from compact master summaries", () => {
+    const cue = {
+      id: "n", cue_type: "number", number_master_id: "m", number_action_offsets_ms: {},
+      children: [{
+        id: "m", cue_type: "audio", name: "master", file_path: "m.wav", file_duration_ms: 5000,
+        duration_ms: 5000, start_time_ms: 2000, end_time_ms: 4000, playback_rate: 2, loop_count: 1,
+      }],
+    } as any;
+    expect(numberMasterDuration(cue)).toBe(2000);
+  });
   it("round-trips Number trim deltas between timeline and source time at audio rates", () => {
     const fast = { cue_type: "audio", rate: 2 } as any;
     const slow = { cue_type: "audio", rate: 0.5 } as any;

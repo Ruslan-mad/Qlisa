@@ -33,7 +33,7 @@ export function LevelsTab({
     media_source_revision: cue.media_source_revision,
     start_time_ms: (cue as AudioCueData | VideoCueData).start_time_ms,
     end_time_ms: (cue as AudioCueData | VideoCueData).end_time_ms,
-    rate: cue.cue_type === "audio" ? (cue as AudioCueData).rate || 1 : 1,
+    rate: cue.cue_type === "audio" || cue.cue_type === "video" ? (cue as AudioCueData | VideoCueData).rate || 1 : 1,
   }) : false;
 
   useEffect(() => {

@@ -42,7 +42,7 @@ export function WaveformViewer({
     media_source_revision: cue.media_source_revision,
     start_time_ms: cue.start_time_ms,
     end_time_ms: cue.end_time_ms,
-    rate: cue.cue_type === "audio" && "rate" in cue ? cue.rate || 1 : 1,
+    rate: cue.cue_type === "audio" || cue.cue_type === "video" ? cue.rate || 1 : 1,
   });
 
   const paint = useCallback<TrimPainter>(

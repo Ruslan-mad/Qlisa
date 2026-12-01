@@ -52,6 +52,7 @@ import { useLocale } from "../../i18n";
 import { ColorPicker } from "../Inspector/ColorPicker";
 import { mergeOutputMonitorAssignments } from "./preferencesModel";
 import { MediaRuntimeSection } from "./MediaRuntimeSection";
+import { ClickerPreferencesSection } from "./ClickerPreferencesSection";
 import { DEFAULT_STATUS_BAR_PREFERENCES, moveStatusMetric, normalizeStatusBarPreferences, reorderStatusMetric } from "../Transport/statusBarModel";
 import { acquireStatusBarPolling, useStatusBarStore } from "../../stores/statusBarStore";
 
@@ -59,7 +60,7 @@ import { acquireStatusBarPolling, useStatusBarStore } from "../../stores/statusB
 // Sidebar categories
 // ---------------------------------------------------------------------------
 
-type Category = "audio" | "general" | "network" | "networkOutput" | "display" | "personalization" | "mediaRuntime";
+type Category = "audio" | "general" | "network" | "networkOutput" | "display" | "personalization" | "mediaRuntime" | "clicker";
 
 const CATEGORIES: { id: Category; icon: string }[] = [
   { id: "audio",           icon: "🔊" },
@@ -69,6 +70,7 @@ const CATEGORIES: { id: Category; icon: string }[] = [
   { id: "display",         icon: "🖥" },
   { id: "personalization", icon: "🎨" },
   { id: "mediaRuntime", icon: "🎞" },
+  { id: "clicker",        icon: "↕" },
 ];
 
 // ---------------------------------------------------------------------------
@@ -1586,7 +1588,7 @@ const MODAL_W = 740;
 const MODAL_H = 520;
 
 export function PreferencesModal({ onClose, standalone = false }: Props) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const { setGeneralPrefs, setDisplayPrefs } = useWorkspaceStore();
   const [category, setCategory] = useState<Category>("audio");
   const [prefs, setPrefs] = useState<AppPreferences | null>(null);
@@ -2065,7 +2067,7 @@ export function PreferencesModal({ onClose, standalone = false }: Props) {
                 }}
               >
                 <span style={{ fontSize: 14 }}>{cat.icon}</span>
-                {cat.id === "audio" ? t("preferences.audio") : cat.id === "general" ? t("preferences.defaults") : cat.id === "network" ? t("preferencesUi.network") : cat.id === "networkOutput" ? t("networkOutputUi.title") : cat.id === "display" ? t("preferencesUi.display") : cat.id === "personalization" ? t("preferencesUi.personalization") : t("mediaRuntimeUi.settings")}
+                {cat.id === "audio" ? t("preferences.audio") : cat.id === "general" ? t("preferences.defaults") : cat.id === "network" ? t("preferencesUi.network") : cat.id === "networkOutput" ? t("networkOutputUi.title") : cat.id === "display" ? t("preferencesUi.display") : cat.id === "personalization" ? t("preferencesUi.personalization") : cat.id === "clicker" ? (locale === "en" ? "Presenter remote" : "Кликер") : t("mediaRuntimeUi.settings")}
               </button>
             ))}
           </div>
@@ -2156,6 +2158,7 @@ export function PreferencesModal({ onClose, standalone = false }: Props) {
                   <NetworkOutputContent outputs={draftOutputs} onOutputsChange={handleDraftOutputsChange} />
                 )}
                 {category === "mediaRuntime" && <MediaRuntimeSection />}
+                {category === "clicker" && <ClickerPreferencesSection />}
               </>
             )}
           </div>

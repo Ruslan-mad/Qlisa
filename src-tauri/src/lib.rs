@@ -2,6 +2,7 @@
 
 pub mod bundled_fonts;
 pub mod commands;
+pub mod clicker;
 pub mod cue;
 pub mod engine;
 pub mod health;
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use commands::{
+    clicker_cmds::{begin_clicker_binding, cancel_clicker_binding, forget_clicker, get_clicker_status, list_clicker_devices},
     document_cmds::import_document,
     cue_cmds::{
         add_cue, add_cue_to_group, add_number_action, add_targeted_cue, bulk_update_cues,
@@ -332,6 +334,9 @@ pub fn run() {
                 global_preferences_migration_allowed,
             );
             app.manage(app_state);
+            if let Err(error) = crate::clicker::initialize(app.handle().clone()) {
+                log::warn!("Clicker background input could not start: {error}");
+            }
             // Apply the machine-wide Preferences to the initial runtime too;
             // the first workspace is only a mirror and must not recreate the
             // legacy default output graph or timer/UI settings.
@@ -421,6 +426,8 @@ pub fn run() {
                 }
             }
             let midi_listener_for_loop = midi_listener.clone();
+            let cue_start_order = app.state::<AppState>().cue_start_order.clone();
+            let cue_start_order_counter = app.state::<AppState>().cue_start_order_counter.clone();
 
             std::thread::Builder::new()
                 .name("inkue-event-loop".to_string())
@@ -428,6 +435,8 @@ pub fn run() {
                     crate::show::event_loop::run(
                         handle, a_engine, o_engine, d_engine, workspace, preview_session, tc_event_rx,
                         midi_listener_for_loop,
+                        cue_start_order,
+                        cue_start_order_counter,
                     );
                 })
                 .expect("Failed to spawn event loop thread");
@@ -643,6 +652,11 @@ pub fn run() {
             prepare_media_runtime,
             schedule_media_runtime_reinstall,
             // Transport
+            get_clicker_status,
+            list_clicker_devices,
+            begin_clicker_binding,
+            cancel_clicker_binding,
+            forget_clicker,
             go,
             go_cue,
             step_presentation,

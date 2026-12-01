@@ -1,7 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { DragNumber } from "../common/DragNumber";
 import { useLocale } from "../../i18n";
 import { sliderPositionToValue, sliderValueToPosition, stepSliderValue } from "./sliderScaleModel";
+import {
+  advanceGeometryCenterDetent,
+  geometrySliderPositionFromPointer,
+  geometryValueAtDetentPosition,
+  idleGeometryCenterDetent,
+  releaseGeometryCenterDetent,
+  type GeometryCenterDetentState,
+} from "./geometrySnapModel";
 
 /** Translate the shared Inspector vocabulary while keeping user data and protocol names intact. */
 const INSPECTOR_LABEL_KEYS: Record<string, string> = {
@@ -223,6 +231,7 @@ export function SliderRow({
   mixedLabel,
   commitOnRelease = false,
   centered,
+  resetValue,
   onChange,
 }: {
   label: string;
@@ -237,15 +246,52 @@ export function SliderRow({
   /** Multi-edit can commit once at the end of a drag while keeping identical markup. */
   commitOnRelease?: boolean;
   /** Optional actual-value neutral point for pointer use. Keyboard arrows use actual values. */
-  centered?: { value: number; snapTolerance: number };
+  centered?: { value: number; snapTolerance: number; detent?: boolean };
+  resetValue?: number;
   onChange: (v: number) => void;
 }) {
   const text = useInspectorText();
   const displayValue = value ?? (centered ? centered.value : (min + max) / 2);
   const [draft, setDraft] = useState(displayValue);
   const pointerActive = useRef(false);
-  useEffect(() => { setDraft(displayValue); }, [displayValue]);
-  const readout = commitOnRelease && draft !== displayValue
+  const detentGesture = useRef<{
+    previousX: number;
+    offset: number;
+    state: GeometryCenterDetentState;
+    value: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!detentGesture.current) setDraft(displayValue);
+  }, [displayValue]);
+  const updateDetent = (event: PointerEvent<HTMLInputElement>, released = false) => {
+    const gesture = detentGesture.current;
+    if (!centered?.detent || !gesture) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const effectiveX = event.clientX - gesture.offset;
+    const centerX = rect.left + rect.width / 2;
+    const trackWidth = Math.max(1, rect.width - 16);
+    gesture.state = advanceGeometryCenterDetent(
+      gesture.state, gesture.previousX, effectiveX, centerX, trackWidth,
+    );
+    gesture.previousX = effectiveX;
+    if (released) {
+      gesture.state = releaseGeometryCenterDetent(gesture.state, effectiveX, centerX, trackWidth);
+    }
+    const position = geometrySliderPositionFromPointer(effectiveX, rect.left, rect.width);
+    const raw = geometryValueAtDetentPosition(position, min, max, centered.value, gesture.state);
+    const next = stepSliderValue(raw, 0, min, max, step);
+    if (gesture.value !== next) {
+      gesture.value = next;
+      setDraft(next);
+      if (!commitOnRelease) onChange(next);
+    }
+    if (released && commitOnRelease) onChange(next);
+  };
+  const endPointer = () => {
+    pointerActive.current = false;
+    detentGesture.current = null;
+  };
+  const readout = (commitOnRelease || centered?.detent) && draft !== displayValue
     ? format(draft)
     : value == null ? mixedLabel ?? "—" : format(value);
   return (
@@ -266,6 +312,7 @@ export function SliderRow({
         aria-valuetext={centered ? format(draft) : undefined}
         disabled={disabled}
         onChange={(e) => {
+          if (detentGesture.current) return;
           const raw = parseFloat(e.target.value);
           const next = centered
             ? sliderPositionToValue(raw, min, max, centered.value, pointerActive.current ? centered.snapTolerance : 0)
@@ -274,16 +321,33 @@ export function SliderRow({
           if (!commitOnRelease) onChange(next);
         }}
         onPointerDown={(e) => {
-          if (!centered) return;
+          if (!centered || e.button !== 0) return;
           pointerActive.current = true;
           e.currentTarget.setPointerCapture(e.pointerId);
+          if (!centered.detent) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const thumbX = rect.left + 8 + Number(e.currentTarget.value) * Math.max(1, rect.width - 16);
+          const offset = Math.abs(e.clientX - thumbX) <= 10 ? e.clientX - thumbX : 0;
+          detentGesture.current = {
+            previousX: e.clientX - offset,
+            offset,
+            state: idleGeometryCenterDetent(),
+            value: draft,
+          };
+          updateDetent(e);
         }}
-        onPointerUp={() => {
-          pointerActive.current = false;
-          if (commitOnRelease) onChange(draft);
+        onPointerMove={(e) => updateDetent(e)}
+        onPointerUp={(e) => {
+          if (detentGesture.current) updateDetent(e, true);
+          else if (commitOnRelease) onChange(draft);
+          endPointer();
         }}
-        onPointerCancel={() => { pointerActive.current = false; }}
-        onLostPointerCapture={() => { pointerActive.current = false; }}
+        onPointerCancel={endPointer}
+        onLostPointerCapture={endPointer}
+        onDoubleClick={resetValue == null || disabled ? undefined : () => {
+          setDraft(resetValue);
+          if (draft !== resetValue || value !== resetValue) onChange(resetValue);
+        }}
         onKeyDown={(e) => {
           pointerActive.current = false;
           if (!centered || (e.key !== "ArrowLeft" && e.key !== "ArrowDown" && e.key !== "ArrowRight" && e.key !== "ArrowUp")) return;

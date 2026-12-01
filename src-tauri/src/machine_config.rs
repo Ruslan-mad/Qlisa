@@ -4,7 +4,7 @@
 //! because hardware settings are machine-specific — the workspace travels
 //! with the show while these stay on the machine.
 
-use std::path::{Path, PathBuf};
+use std::{fs, io::Write, path::{Path, PathBuf}};
 
 use crate::{
     preferences::{AppPreferences, MachineAudioConfig, NetworkInterfaceConfig, OscReceiveConfig},
@@ -37,6 +37,41 @@ pub(crate) fn config_base_dir() -> PathBuf {
             .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|_| PathBuf::from("."))
     }
+}
+
+/// Atomically write a small machine-local JSON sidecar. The temporary file is
+/// placed beside the destination so replacement stays on the same volume.
+pub(crate) fn save_machine_json<T: serde::Serialize>(file_name: &str, value: &T) -> anyhow::Result<()> {
+    let destination = config_base_dir().join("Inkue").join(file_name);
+    let parent = destination.parent().ok_or_else(|| anyhow::anyhow!("Invalid machine config path"))?;
+    fs::create_dir_all(parent)?;
+    let temporary = destination.with_extension("json.new");
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let mut file = fs::File::create(&temporary)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    atomic_replace(&temporary, &destination)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+            source.as_ptr(), destination.as_ptr(),
+            windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
+                | windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(not(windows))]
+fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::rename(source, destination)
 }
 
 // ---------------------------------------------------------------------------

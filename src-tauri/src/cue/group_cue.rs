@@ -521,7 +521,7 @@ impl GroupCue {
                         local < child_start.saturating_add(duration.as_millis() as u64)
                     });
                     if local >= child_start && child_active {
-                        if child.go(ctx).is_ok() {
+                        if child.go(&ctx.for_visual_child(self.visual_group_order)).is_ok() {
                             child.seek_timeline_position(local.saturating_sub(child_start), ctx);
                             if was_paused && child.is_running() {
                                 let _ = child.pause(ctx);
@@ -563,7 +563,7 @@ impl GroupCue {
             return;
         };
         let child_id = self.children[idx].id();
-        if self.children[idx].go(ctx).is_err() {
+        if self.children[idx].go(&ctx.for_visual_child(self.visual_group_order)).is_err() {
             self.fired_child_ids.extend(pending_nested_go_ids);
             return;
         }
@@ -943,15 +943,13 @@ impl GroupCue {
 
     fn go_child_with_fade(&mut self, idx: usize, ctx: &CueContext, shared_fade: Option<&FadeSpec>) -> Result<()> {
         let shared_fade = shared_fade.or(self.number_shared_fade.as_ref());
-        let child_ctx = self.visual_group_order
-            .map(|order| ctx.with_visual_group_order(order));
-        let child_ctx = child_ctx.as_ref().unwrap_or(ctx);
+        let child_ctx = ctx.for_visual_child(self.visual_group_order);
         let (id, nested_ids) = {
             let child = &mut self.children[idx];
             if child.is_disabled() {
                 anyhow::bail!("Cue '{}' is disarmed", child.name());
             }
-            child.go_with_fade(child_ctx, shared_fade)?;
+            child.go_with_fade(&child_ctx, shared_fade)?;
             (child.id(), child.take_fired_cue_ids())
         };
         self.fired_child_ids.push(id);
@@ -1020,7 +1018,7 @@ impl GroupCue {
             self.stop_other_children_except(ctx, &[backdrop_id]);
             if let Some(backdrop) = self.children.iter_mut().find(|child| child.id() == backdrop_id) {
                 if matches!(backdrop.state(), CueState::Completed | CueState::Standby) {
-                    let _ = backdrop.go(ctx);
+                    let _ = backdrop.go(&ctx.for_visual_child(self.visual_group_order));
                 }
                 if backdrop.is_running() { let _ = backdrop.pause(ctx); }
             }
@@ -2382,7 +2380,7 @@ impl Cue for GroupCue {
         if let Some(id) = backdrop_id {
             if let Some(backdrop) = self.children.iter_mut().find(|child| child.id() == id) {
                 if matches!(backdrop.state(), CueState::Completed | CueState::Standby) {
-                    let _ = backdrop.go(ctx);
+                    let _ = backdrop.go(&ctx.for_visual_child(self.visual_group_order));
                 }
                 if backdrop.is_running() {
                     let _ = backdrop.pause(ctx);
@@ -2392,7 +2390,7 @@ impl Cue for GroupCue {
 
         if let Err(error) = self.go_child(target_idx, ctx) {
             if restart_retained_image {
-                let restored = self.children[target_idx].go(ctx).is_ok()
+                let restored = self.children[target_idx].go(&ctx.for_visual_child(self.visual_group_order)).is_ok()
                     && (!self.children[target_idx].is_running() || self.children[target_idx].pause(ctx).is_ok());
                 if !restored {
                     self.presentation_retained_background_id = None;

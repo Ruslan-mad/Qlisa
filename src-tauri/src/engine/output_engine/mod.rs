@@ -11,6 +11,7 @@
 
 mod blend;
 mod browser_surface;
+mod color_correction;
 mod fade;
 /// macOS-only: AppKit NSWindow creation + control for the GL output path.
 #[cfg(target_os = "macos")]
@@ -19,10 +20,12 @@ mod mpv_events;
 mod render;
 mod runtime;
 mod slot;
+mod transition;
 mod types;
 mod warp;
 
 pub use blend::BlendMode;
+pub use color_correction::ColorCorrection;
 pub use browser_surface::{validate_browser_url, BrowserSurfaceManager, BrowserSurfaceState};
 use render::RenderRuntime;
 use runtime::OutputPipelineConfig;
@@ -30,7 +33,7 @@ pub(crate) use runtime::OutputRegistry;
 use types::{compose_display_props, FadeAnimState, MpvCtx, OutputVoice, PendingVideoStart};
 pub use types::{
     ContentRequest, FitMode, LayerOrder, LayerOrderKey, LayerStyle, OutputStatus, OutputSurface, OutputTransform, ScreenInfo,
-    SurfaceId, TestPattern, VideoGeometry, VoiceId,
+    SurfaceId, TestPattern, VideoGeometry, VisualCrossfade, VoiceId,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -969,6 +972,7 @@ pub struct OutputEngine {
     voices: Mutex<HashMap<VoiceId, OutputVoice>>,
     status_tx: Sender<OutputStatus>,
     status_rx: Mutex<Receiver<OutputStatus>>,
+    crossfades: Mutex<Vec<PendingCrossfade>>,
     default_surface_id: SurfaceId,
     audio_engine: Arc<AudioEngine>,
     app_handle: tauri::AppHandle,
@@ -1019,6 +1023,16 @@ fn media_probe_can_return(
     width.is_some_and(|value| value > 0)
         && height.is_some_and(|value| value > 0)
         && display_aspect.is_some_and(|value| value.is_finite() && value > 0.0)
+}
+
+struct PendingCrossfade {
+    incoming: VoiceId,
+    outgoing: VoiceId,
+    duration_in_ms: u32,
+    duration_out_ms: u32,
+    cover_is_opaque: bool,
+    waiting_until: Instant,
+    finish_at: Option<Instant>,
 }
 
 impl OutputEngine {
@@ -1369,6 +1383,7 @@ impl OutputEngine {
             voices: Mutex::new(HashMap::new()),
             status_tx,
             status_rx: Mutex::new(status_rx),
+            crossfades: Mutex::new(Vec::new()),
             default_surface_id: Uuid::new_v4(),
             audio_engine,
             app_handle: app_handle.clone(),
@@ -1401,6 +1416,7 @@ impl OutputEngine {
             voices: Mutex::new(HashMap::new()),
             status_tx,
             status_rx: Mutex::new(status_rx),
+            crossfades: Mutex::new(Vec::new()),
             default_surface_id: Uuid::new_v4(),
             audio_engine,
             app_handle: app_handle.clone(),
@@ -2281,6 +2297,10 @@ impl OutputEngine {
     /// Display video, image, or a live feed on a named output.  A voice is
     /// claimed before native work begins and all failures roll the claim back.
     pub fn show_content(&self, req: ContentRequest<'_>) -> Result<VoiceId> {
+        self.show_content_multi_with_geometry(req, &[], &HashMap::new())
+    }
+
+    fn show_content_single(&self, req: ContentRequest<'_>, defer_crossfade: bool) -> Result<VoiceId> {
         let layer_order = self.resolve_layer_order(req.layer_group_order, req.layer_child_order);
         let Some((output_id, output)) = self.pipeline_for_output(req.output_id) else {
             return Err(match req.output_id {
@@ -2357,7 +2377,10 @@ impl OutputEngine {
                 audio_voice_id: req.audio_voice_id,
                 url: crate::engine::mpv_sys::path_to_mpv_url(req.file_path),
                 is_image: req.is_image,
+                playback_rate: req.playback_rate,
                 fade_in_ms: req.fade_in_ms,
+                crossfade_out_ms: req.crossfade.map(|fade| fade.out_ms),
+                defer_crossfade,
                 loop_count: req.loop_count,
                 initial_seek_action_ms: req.initial_seek_action_ms,
                 start_ms: req.start_ms,
@@ -2402,33 +2425,31 @@ impl OutputEngine {
                 }
                 ids
             });
+        let requested_output = self.pipeline_for_output(req.output_id);
+        let actual_outputs = if ids.is_empty() {
+            requested_output.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+        } else {
+            ids.iter().map(|id| (*id).to_owned()).collect()
+        };
+        let outgoing = self.crossfade_outgoing(&req, &actual_outputs);
+        let defer_crossfade = outgoing.is_some();
+        let cover_is_opaque = req.layer_style.black_bars
+            && req.layer_style.opacity >= 1.0
+            && req.presentation_video_layout.is_none()
+            && !actual_outputs.iter().any(|id| {
+                geometry_for_output(id, &req.geometry, geometry_by_output).has_crop()
+            });
         if ids.is_empty() {
-            let resolved_geometry = self
-                .pipeline_for_output(req.output_id)
+            let resolved_geometry = requested_output
                 .map(|(id, _)| *geometry_for_output(&id, &req.geometry, geometry_by_output))
                 .unwrap_or(req.geometry);
-            return self.show_content(ContentRequest {
-                file_path: req.file_path,
-                is_image: req.is_image,
-                fade_in_ms: req.fade_in_ms,
-                loop_count: req.loop_count,
-                initial_seek_action_ms: req.initial_seek_action_ms,
-                start_ms: req.start_ms,
-                end_ms: req.end_ms,
-                screen_index: req.screen_index,
-                output_id: req.output_id,
-                audio_voice_id: req.audio_voice_id,
-                display_duration_ms: req.display_duration_ms,
-                hold_last_frame: req.hold_last_frame,
-                geometry: resolved_geometry,
-                live_source: req.live_source,
-                layer_style: req.layer_style,
-                layer_group_order: req.layer_group_order,
-                layer_child_order: req.layer_child_order,
-                presentation_video_layout: req.presentation_video_layout,
-                slices: req.slices,
-                preload: req.preload,
-            });
+            let duration_in_ms = req.crossfade.unwrap_or_default().in_ms;
+            let primary = self.show_content_single(
+                ContentRequest { geometry: resolved_geometry, ..req },
+                defer_crossfade,
+            )?;
+            self.queue_crossfade(primary, outgoing, duration_in_ms, cover_is_opaque);
+            return Ok(primary);
         }
         let layer_order = self.resolve_layer_order(req.layer_group_order, req.layer_child_order);
         let mut voices = Vec::with_capacity(ids.len());
@@ -2438,9 +2459,11 @@ impl OutputEngine {
             } else {
                 None
             };
-            let voice = match self.show_content(ContentRequest {
+            let voice = match self.show_content_single(ContentRequest {
+                crossfade: req.crossfade,
                 file_path: req.file_path,
                 is_image: req.is_image,
+                playback_rate: req.playback_rate,
                 fade_in_ms: req.fade_in_ms,
                 loop_count: req.loop_count,
                 start_ms: req.start_ms,
@@ -2459,7 +2482,7 @@ impl OutputEngine {
                 presentation_video_layout: req.presentation_video_layout,
                 slices: req.slices.clone(),
                 preload: req.preload,
-            }) {
+            }, defer_crossfade) {
                 Ok(voice) => voice,
                 Err(error) => {
                     for previous in voices {
@@ -2479,7 +2502,150 @@ impl OutputEngine {
             .lock()
             .map_err(|_| anyhow!("voice completion state poisoned"))?
             .insert(primary, HashSet::new());
+        self.queue_crossfade(
+            primary,
+            outgoing,
+            req.crossfade.unwrap_or_default().in_ms,
+            cover_is_opaque,
+        );
         Ok(primary)
+    }
+
+    fn crossfade_outgoing(
+        &self,
+        req: &ContentRequest<'_>,
+        outputs: &[String],
+    ) -> Option<(VoiceId, u32)> {
+        req.crossfade?;
+        if req.preload || req.layer_style.blend_mode != BlendMode::Normal {
+            return None;
+        }
+        let voice_outputs = self.voice_outputs.lock().ok()?.clone();
+        let groups = self.voice_groups.lock().ok()?.clone();
+        let replacing: HashSet<_> = self.crossfades.lock().ok()?.iter()
+            .map(|fade| fade.outgoing)
+            .collect();
+        let secondary: HashSet<_> = groups.values().flat_map(|group| group.iter().skip(1)).collect();
+        let candidates = voice_outputs.iter().filter_map(|(voice, output)| {
+            if secondary.contains(voice) || replacing.contains(voice) {
+                return None;
+            }
+            let members = self.crossfade_slots(*voice)?;
+            let order = members.iter().try_fold(0, |order, (id, slot)| {
+                let state = slot.state.lock().ok()?;
+                if state.voice_id != Some(*id) || state.blend_mode != BlendMode::Normal
+                    || state.pending_reveal.is_some() || state.pending_unload
+                    || state.crossfade_out_ms.unwrap_or(0) == 0
+                {
+                    return None;
+                }
+                (state.layer_key.band == slot::resolve_layer_band(req.layer_style.layer))
+                    .then_some(order.max(state.last_order_seq))
+            })?;
+            let duration = members.first()?.1.state.lock().ok()?.crossfade_out_ms;
+            let output_ids = match groups.get(voice) {
+                Some(group) => group.iter().map(|member| voice_outputs.get(member).cloned())
+                    .collect::<Option<Vec<_>>>()?,
+                None => vec![output.clone()],
+            };
+            Some(transition::VisualCandidate {
+                voice: *voice,
+                output_ids,
+                authored_layer: req.layer_style.layer,
+                standalone: true,
+                screensaver: false,
+                stopping: false,
+                crossfade_out_ms: duration,
+                start_order: order,
+            })
+        });
+        transition::select_outgoing(outputs, req.layer_style.layer, true, false, candidates)
+    }
+
+    fn crossfade_slots(&self, primary: VoiceId) -> Option<Vec<(VoiceId, Arc<slot::VideoSlot>)>> {
+        let members = self.voice_groups.lock().ok()?.get(&primary)
+            .cloned().unwrap_or_else(|| vec![primary]);
+        members.into_iter().map(|voice| {
+            let output = self.pipeline_for_voice(voice)?;
+            let slot = slot::slot_for_voice(&output.slot_registry, voice)?;
+            Some((voice, slot))
+        }).collect()
+    }
+
+    fn queue_crossfade(
+        &self,
+        incoming: VoiceId,
+        outgoing: Option<(VoiceId, u32)>,
+        duration_in_ms: u32,
+        cover_is_opaque: bool,
+    ) {
+        let Some((outgoing, duration_out_ms)) = outgoing else {
+            return;
+        };
+        if let Ok(mut crossfades) = self.crossfades.lock() {
+            crossfades.push(PendingCrossfade {
+                incoming,
+                outgoing,
+                duration_in_ms,
+                duration_out_ms,
+                cover_is_opaque,
+                waiting_until: Instant::now() + Duration::from_secs(3),
+                finish_at: None,
+            });
+        }
+    }
+
+    fn advance_crossfades(&self, out: &mut Vec<OutputStatus>) {
+        let Ok(mut crossfades) = self.crossfades.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        crossfades.retain_mut(|fade| {
+            let outgoing = self.crossfade_slots(fade.outgoing);
+            if let Some(finish_at) = fade.finish_at {
+                if outgoing.is_none() {
+                    return false;
+                }
+                if now < finish_at {
+                    return true;
+                }
+                self.stop_content(fade.outgoing, 0, 10);
+                out.push(OutputStatus::CrossfadeCompleted { voice_id: fade.outgoing });
+                return false;
+            }
+            let Some(incoming) = self.crossfade_slots(fade.incoming) else {
+                return false;
+            };
+            if outgoing.is_none() || now >= fade.waiting_until {
+                for (id, slot) in incoming {
+                    slot::reveal_crossfade(&slot, id, None);
+                }
+                return false;
+            }
+            let ready = incoming.iter().all(|(id, slot)| {
+                slot.state.lock().ok().is_some_and(|state| {
+                    state.voice_id == Some(*id) && state.crossfade_ready
+                })
+            });
+            if !ready {
+                return true;
+            }
+            let duration = if fade.duration_in_ms == 0 {
+                fade.duration_out_ms
+            } else {
+                fade.duration_in_ms
+            };
+            if fade.duration_in_ms == 0 || !fade.cover_is_opaque {
+                for (id, slot) in outgoing.unwrap_or_default() {
+                    slot::fade_crossfade_out(&slot, id, duration);
+                }
+            }
+            for (id, slot) in incoming {
+                slot::reveal_crossfade(&slot, id, Some(fade.duration_in_ms));
+            }
+            fade.finish_at = Some(now + Duration::from_millis(u64::from(duration)));
+            true
+        });
     }
 
     /// Display a live external BGRA source (currently the NDI receiver) on a
@@ -2711,12 +2877,9 @@ impl OutputEngine {
     /// Resolve the owner and slot before dropping ownership.  This ordering
     /// matters when a stop arrives concurrently with a destination update.
     pub fn stop_content(&self, voice_id: VoiceId, visual_fade_ms: u32, audio_fade_ms: u32) {
-        if let Some(members) = self
-            .voice_groups
-            .lock()
-            .ok()
-            .and_then(|mut m| m.remove(&voice_id))
-        {
+        let members = self.voice_groups.lock().ok()
+            .and_then(|mut groups| groups.remove(&voice_id));
+        if let Some(members) = members {
             self.voice_group_completed.lock().ok().map(|mut m| {
                 m.remove(&voice_id);
             });
@@ -3176,8 +3339,10 @@ impl OutputEngine {
     ) -> Result<VoiceId> {
         self.show_content(ContentRequest {
             preload: false,
+            crossfade: None,
             file_path,
             is_image: false,
+            playback_rate: 1.0,
             fade_in_ms: 0,
             loop_count,
             initial_seek_action_ms: None,
@@ -4207,6 +4372,7 @@ impl OutputEngine {
                         }
                     }
                 }
+                completed @ OutputStatus::CrossfadeCompleted { .. } => completed,
                 OutputStatus::Duration {
                     voice_id,
                     duration_ms,
@@ -4235,6 +4401,7 @@ impl OutputEngine {
                 }
             });
         }
+        self.advance_crossfades(&mut out);
         out
     }
 
