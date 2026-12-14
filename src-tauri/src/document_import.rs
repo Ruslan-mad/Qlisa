@@ -13,6 +13,10 @@ const MAX_PAGES: usize = 500;
 const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TOTAL_PNG_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RENDER_SIDE: u32 = 1920;
+#[cfg(windows)]
+const MAX_PDF_RENDER_ATTEMPTS: usize = 4;
+#[cfg(windows)]
+const PDF_RENDER_SAFETY_FACTOR: f64 = 0.995;
 const BASE_PIXELS_PER_POINT: f64 = 2.0;
 const OFFICE_TIMEOUT_SECS: u64 = 180;
 const LIBREOFFICE_TIMEOUT_SECS: u64 = 180;
@@ -297,20 +301,26 @@ fn collect_and_validate_pages(stage: &Path) -> Result<Vec<PathBuf>> {
 fn validate_png(path: &Path) -> Result<(u32, u32)> {
     let bytes =
         fs::read(path).with_context(|| format!("Не удалось прочитать PNG: {}", path.display()))?;
-    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
-        bail!(
-            "Конвертер создал повреждённую PNG страницу: {}",
-            path.display()
-        );
-    }
-    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
-    if width == 0 || height == 0 || width > MAX_RENDER_SIDE || height > MAX_RENDER_SIDE {
+    let (width, height) = png_dimensions(&bytes)
+        .with_context(|| format!("Не удалось проверить PNG страницу: {}", path.display()))?;
+    if width > MAX_RENDER_SIDE || height > MAX_RENDER_SIDE {
         bail!(
             "PNG страница имеет недопустимый размер: {}×{}.",
             width,
             height
         );
+    }
+    Ok((width, height))
+}
+
+fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        bail!("Конвертер создал повреждённую PNG страницу.");
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    if width == 0 || height == 0 {
+        bail!("PNG страница имеет недопустимый размер: {}×{}.", width, height);
     }
     Ok((width, height))
 }
@@ -380,48 +390,82 @@ fn render_pdf_on_mta(source: &Path, destination: &Path) -> Result<()> {
         let size = page
             .Size()
             .with_context(|| format!("Не удалось прочитать размер PDF страницы {}", index + 1))?;
-        let (width, height) = page_dimensions(size.Width as f64, size.Height as f64)?;
-        let options =
-            PdfPageRenderOptions::new().context("Не удалось создать настройки PDF рендеринга")?;
-        options.SetDestinationWidth(width)?;
-        options.SetDestinationHeight(height)?;
-        options.SetBackgroundColor(Color {
-            A: 255,
-            R: 255,
-            G: 255,
-            B: 255,
-        })?;
-        options.SetBitmapEncoderId(BitmapEncoder::PngEncoderId()?)?;
-
-        let stream =
-            InMemoryRandomAccessStream::new().context("Не удалось создать поток PDF страницы")?;
-        page.RenderWithOptionsToStreamAsync(&stream, &options)
-            .with_context(|| format!("Не удалось отрисовать PDF страницу {}", index + 1))?
-            .get()
-            .with_context(|| {
-                format!(
-                    "PDF renderer завершился с ошибкой на странице {}",
-                    index + 1
-                )
+        let (mut width, mut height) = page_dimensions(size.Width as f64, size.Height as f64)?;
+        for attempt in 0..MAX_PDF_RENDER_ATTEMPTS {
+            let options = PdfPageRenderOptions::new()
+                .context("Не удалось создать настройки PDF рендеринга")?;
+            options.SetDestinationWidth(width)?;
+            options.SetDestinationHeight(height)?;
+            options.SetBackgroundColor(Color {
+                A: 255,
+                R: 255,
+                G: 255,
+                B: 255,
             })?;
-        let size = stream.Size()?;
-        if size == 0 || size > MAX_PAGE_BYTES || size > u32::MAX as u64 {
-            bail!("PDF страница {} превышает лимит размера PNG.", index + 1);
+            options.SetBitmapEncoderId(BitmapEncoder::PngEncoderId()?)?;
+
+            let stream =
+                InMemoryRandomAccessStream::new().context("Не удалось создать поток PDF страницы")?;
+            page.RenderWithOptionsToStreamAsync(&stream, &options)
+                .with_context(|| format!("Не удалось отрисовать PDF страницу {}", index + 1))?
+                .get()
+                .with_context(|| {
+                    format!(
+                        "PDF renderer завершился с ошибкой на странице {}",
+                        index + 1
+                    )
+                })?;
+            let size = stream.Size()?;
+            if size < 24 || size > u32::MAX as u64 {
+                bail!("PDF страница {} превышает лимит размера PNG.", index + 1);
+            }
+
+            let header_reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+            header_reader.LoadAsync(24)?.get()?;
+            let mut header = [0_u8; 24];
+            header_reader.ReadBytes(&mut header)?;
+            let (rendered_width, rendered_height) = png_dimensions(&header)?;
+            let _ = header_reader.Close();
+
+            if rendered_width > MAX_RENDER_SIDE || rendered_height > MAX_RENDER_SIDE {
+                if attempt + 1 == MAX_PDF_RENDER_ATTEMPTS {
+                    bail!(
+                        "PNG страница имеет недопустимый размер: {}×{}.",
+                        rendered_width,
+                        rendered_height
+                    );
+                }
+
+                let rendered_side = rendered_width.max(rendered_height) as f64;
+                // WinRT accepts DIP sizes and can scale its PNG for the active display DPI.
+                // Leave a small margin so integer rounding stays below the 1920 px cap.
+                let scale = (MAX_RENDER_SIDE as f64 / rendered_side) * PDF_RENDER_SAFETY_FACTOR;
+                width = ((width as f64 * scale).floor() as u32).max(1);
+                height = ((height as f64 * scale).floor() as u32).max(1);
+                let _ = stream.Close();
+                continue;
+            }
+            if size > MAX_PAGE_BYTES {
+                bail!("PDF страница {} превышает лимит размера PNG.", index + 1);
+            }
+
+            let next_total = total_bytes
+                .checked_add(size)
+                .ok_or_else(|| anyhow!("Слишком большой объём страниц PDF"))?;
+            if next_total > MAX_TOTAL_PNG_BYTES {
+                bail!("Суммарный размер страниц PDF превышает ограничение 512 МБ.");
+            }
+            let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+            reader.LoadAsync(size as u32)?.get()?;
+            let mut bytes = vec![0_u8; size as usize];
+            reader.ReadBytes(&mut bytes)?;
+            let output = destination.join(page_file_name(index + 1));
+            fs::write(output, bytes).context("Не удалось сохранить PNG страницу PDF")?;
+            total_bytes = next_total;
+            let _ = reader.Close();
+            let _ = stream.Close();
+            break;
         }
-        total_bytes = total_bytes
-            .checked_add(size)
-            .ok_or_else(|| anyhow!("Слишком большой объём страниц PDF"))?;
-        if total_bytes > MAX_TOTAL_PNG_BYTES {
-            bail!("Суммарный размер страниц PDF превышает ограничение 512 МБ.");
-        }
-        let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
-        reader.LoadAsync(size as u32)?.get()?;
-        let mut bytes = vec![0_u8; size as usize];
-        reader.ReadBytes(&mut bytes)?;
-        let output = destination.join(page_file_name(index + 1));
-        fs::write(output, bytes).context("Не удалось сохранить PNG страницу PDF")?;
-        let _ = reader.Close();
-        let _ = stream.Close();
         let _ = page.Close();
     }
     Ok(())
