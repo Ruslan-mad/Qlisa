@@ -31,7 +31,7 @@
   },
   "webview2OfflineInstaller": {
     "url": "https://go.microsoft.com/fwlink/p/?LinkId=2124701",
-    "sha256": "d3cbe8fedb104282d745fff106993efead51ae94f5595a4e75804446a974f9c3",
+    "sha256": "00e9d4b9a1fc262393234092f4aa5ec565479caed2801d2df01634a7429674eb",
     "signer": "Microsoft Corporation"
   }
 }
