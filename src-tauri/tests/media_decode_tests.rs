@@ -12,7 +12,9 @@ use std::io::Write;
 
 use common::*;
 use inkue_lib::cue::audio_cue::AudioCue;
-use inkue_lib::cue::media_decode::{decode_audio_track, probe_audio_track};
+use inkue_lib::cue::media_decode::{
+    decode_audio_track, decode_slice_ranges, probe_audio_track, StreamingAudioSource,
+};
 
 fn is_non_silent(samples: &[f32]) -> bool {
     samples.iter().any(|s| s.abs() > 0.01)
@@ -218,5 +220,63 @@ fn decode_real_m4a_aac() {
         decode_real_fixture("m4a");
     } else {
         decode_real_fixture("aac");
+    }
+}
+
+#[test]
+fn stream_aac_m4a_uses_decoder_channel_layout() {
+    let fixture_dir = fixtures_audio_dir();
+    let cases = [
+        ("mono_aac.m4a", fixture_dir.join("mono_aac.m4a"), 1_u16),
+        ("stereo_aac.m4a", fixture_dir.join("stereo_aac.m4a"), 2_u16),
+    ];
+
+    for (name, path, expected_channels) in cases {
+        let info = probe_audio_track(&path)
+            .unwrap_or_else(|error| panic!("probe {name}: {error}"))
+            .expect("AAC track should be present");
+        assert_eq!(info.channels, expected_channels, "{name} channel count");
+        assert_eq!(info.sample_rate, 44_100, "{name} sample rate");
+
+        let (samples, channels, sample_rate) =
+            decode_audio_track(&path).unwrap().expect("decode AAC track");
+        assert_eq!((channels, sample_rate), (expected_channels, 44_100));
+        assert!(is_non_silent(&samples), "{name} decoded silence");
+
+        let start = 2_048;
+        let end = 3_072;
+        let (slice, offsets) = decode_slice_ranges(&path, info, &[(start, end)])
+            .unwrap()
+            .expect("slice decode should use the probed channel layout");
+        assert_eq!(offsets, vec![0]);
+        assert_eq!(slice.len(), (end - start) as usize * expected_channels as usize);
+
+        let source = StreamingAudioSource::start_at(path.clone(), info, start)
+            .unwrap_or_else(|error| panic!("start stream {name}: {error}"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !source.is_ready() && !source.is_eof() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(source.is_ready(), "{name} did not become ready");
+        assert_eq!(source.decode_failures(), 0, "{name} decoder failed");
+        assert!(source.buffered_samples() > 0, "{name} stream has no PCM");
+        assert!(source.buffered_samples() >= 512 * expected_channels as usize);
+        for frame_index in 0..512 {
+            let mut frame = [0.0; 2];
+            assert!(source.pop_frame(&mut frame), "{name} stream ended at frame {frame_index}");
+            let base = frame_index * expected_channels as usize;
+            assert!((frame[0] - slice[base]).abs() < 1e-6, "{name} left frame {frame_index} differs from slice");
+            if expected_channels == 1 {
+                assert_eq!(frame[0], frame[1], "{name} mono output must feed both channels");
+            } else {
+                assert!((frame[1] - slice[base + 1]).abs() < 1e-6, "{name} right frame {frame_index} differs from slice");
+            }
+        }
+        if expected_channels == 2 {
+            assert!(
+                (0..512).any(|frame| (slice[frame * 2] - slice[frame * 2 + 1]).abs() > 0.02),
+                "{name} fixture must distinguish left and right channels"
+            );
+        }
     }
 }

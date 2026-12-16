@@ -1649,13 +1649,23 @@ fn stream_decoder(path: &Path, gapless: bool) -> Result<Option<StreamDecoder>> {
     };
     let track_id = track.id;
     let params = track.codec_params.clone();
-    let channels = params
+    let metadata_channels = params
         .channels
         .map(|c| c.count() as u16)
-        .unwrap_or(2)
-        .max(1);
+        .filter(|channels| *channels > 0);
     let sample_rate = params.sample_rate.unwrap_or(44_100).max(1);
     let decoder = symphonia::default::get_codecs().make(&params, &DecoderOptions::default())?;
+    // Some containers omit channel layout from CodecParameters even though the
+    // codec configuration contains it. AAC in MP4/M4A is one such case. Use the
+    // decoder's initialized output spec when it is available. This does not
+    // consume the first packet, so seek offsets and gapless handling stay owned
+    // by the format reader and decoder as before.
+    let decoder_channels = decoder.last_decoded().spec().channels.count() as u16;
+    let channels = if decoder_channels > 0 {
+        decoder_channels
+    } else {
+        metadata_channels.unwrap_or(2)
+    };
     Ok(Some(StreamDecoder {
         format,
         decoder,
