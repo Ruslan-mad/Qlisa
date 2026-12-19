@@ -6,6 +6,7 @@ import type {
   OutputPatch,
   ContinueMode,
   FitMode,
+  NormalizationOptions,
 } from "../../lib/types";
 import {
   DEFAULT_COLOR_CORRECTION,
@@ -14,12 +15,17 @@ import {
   getDefaultOutputDestination,
 } from "../../lib/types";
 import { bulkUpdateCues, getCues, getOutputPatchTable } from "../../lib/commands";
+import { enqueueCueNormalization } from "./normalizationQueueRunner";
+import { canNormalizeCue } from "./normalizationModel";
+import { NormalizationDialog } from "./NormalizationDialog";
+import { NormalizationSplitButton } from "./NormalizationSplitButton";
 import { useLocale } from "../../i18n";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { useTimingStore } from "../../stores/timingStore";
 import { Select } from "../common/Select";
 import { CurveSelect } from "../common/CurveSelect";
-import { LOOP_INFINITE, loopCountAfterInfiniteToggle, loopCountAfterToggle } from "./loopModel";
+import { LOOP_INFINITE } from "./loopModel";
+import { LoopEditor } from "./LoopEditor";
 import { ColorPicker } from "./ColorPicker";
 import { Field, Grid2, MiniField, Section, inputStyle } from "./Field";
 import { LevelMatrixGrid } from "./LevelMatrixGrid";
@@ -287,10 +293,14 @@ function specialisedTab(type: CueType, t: (key: string) => string): string | nul
   return labels[type] ?? null;
 }
 
-export function MultiCueInspector({ cueIds, reloadToken }: { cueIds: string[]; reloadToken?: number }) {
+export function MultiCueInspector({ cueIds, reloadToken, onNormalizationChanged }: {
+  cueIds: string[];
+  reloadToken?: number;
+  onNormalizationChanged: () => void | Promise<void>;
+}) {
   const { t, locale } = useLocale();
   const selectionKey = cueIds.join("\u001f");
-  const selectionRef = useRef(selectionKey);
+  const selectionRef = useRef<string | null>(selectionKey);
   const loadGeneration = useRef(0);
   const loadedSelection = useRef<string | null>(null);
   const saveGeneration = useRef(0);
@@ -303,6 +313,7 @@ export function MultiCueInspector({ cueIds, reloadToken }: { cueIds: string[]; r
   const [cues, setCues] = useState<MultiCueRecord[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [normalizationOpen, setNormalizationOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("basics");
   const [patches, setPatches] = useState<OutputPatch[]>([]);
@@ -318,6 +329,8 @@ export function MultiCueInspector({ cueIds, reloadToken }: { cueIds: string[]; r
     if (capabilityRefreshTimer.current) clearTimeout(capabilityRefreshTimer.current);
     capabilityRefreshTimer.current = null;
     previousRuntimeSnapshot.current = null;
+    setNormalizationOpen(false);
+    return () => { selectionRef.current = null; };
   }, [selectionKey]);
 
   useLayoutEffect(() => {
@@ -345,6 +358,7 @@ export function MultiCueInspector({ cueIds, reloadToken }: { cueIds: string[]; r
     if (selectionChanged) {
       setCues(null);
       setTab("basics");
+      setNormalizationOpen(false);
       setError(null);
       setSaving(false);
     }
@@ -460,7 +474,7 @@ export function MultiCueInspector({ cueIds, reloadToken }: { cueIds: string[]; r
     }
   };
 
-  if (loading || !cues) {
+  if (loading || !cues || loadedSelection.current !== selectionKey) {
     return (
       <div style={inspectorRootStyle}>
         <div style={inspectorTitleStyle}><span style={{ fontWeight: 600 }}>{t("multiCueInspector.title", { count: cueIds.length })}</span></div>
@@ -570,11 +584,6 @@ export function MultiCueInspector({ cueIds, reloadToken }: { cueIds: string[]; r
     const onlyImage = types.every((type) => type === "image");
     const onlyWait = types.every((type) => type === "wait");
     const onlyFade = types.every((type) => type === "fade");
-    const allLoopsInfinite = cues.length > 0 && cues.every((cue) => Number(cue.loop_count) === LOOP_INFINITE);
-    const loopCountState = deepState(cues.map((cue) => {
-      const count = Number(cue.loop_count ?? 0);
-      return count === LOOP_INFINITE ? null : count;
-    }));
     return (
       <>
         {!allRebuildEditable && <DisabledHint>{rebuildHint}</DisabledHint>}
@@ -596,27 +605,11 @@ export function MultiCueInspector({ cueIds, reloadToken }: { cueIds: string[]; r
               <MiniField label="Start Time (s)"><MixedNumberInput state={fieldState(cues, "start_time_ms")} mixedLabel={mixedLabel} disabled={saving || !allRebuildEditable} allowNull scale={1000} step={0.001} min={0} max={86400} onCommit={(value) => void save({ start_time_ms: value == null ? null : Math.round(value) }, true)} /></MiniField>
               <MiniField label="End Time (s)"><MixedNumberInput state={fieldState(cues, "end_time_ms")} mixedLabel={mixedLabel} disabled={saving || !allRebuildEditable} allowNull scale={1000} step={0.001} min={0} max={86400} onCommit={(value) => void save({ end_time_ms: value == null ? null : Math.round(value) }, true)} /></MiniField>
             </Grid2>
-            <MixedCheckbox state={deepState(cues.map((cue) => Number(cue.loop_count) > 0))} label="Loop" mixedLabel={mixedLabel} disabled={saving || !allRebuildEditable} onChange={(enabled) => void save({ loop_count: loopCountAfterToggle(enabled) }, true)} />
-            <Grid2>
-              <MiniField label={locale === "ru" ? "Количество повторов" : "Loop count"}><MixedNumberInput state={loopCountState} mixedLabel={mixedLabel} disabled={saving || !allRebuildEditable} step={1} min={0} max={LOOP_INFINITE - 1} onCommit={(value) => { if (value != null) void save({ loop_count: Math.round(value) }, true); }} /></MiniField>
-              <MiniField label="∞"><button
-                disabled={saving || !allRebuildEditable}
-                title={locale === "ru"
-                  ? allLoopsInfinite ? "Выключить бесконечный повтор" : "Включить бесконечный повтор"
-                  : allLoopsInfinite ? "Turn off infinite looping" : "Turn on infinite looping"}
-                aria-label={locale === "ru"
-                  ? allLoopsInfinite ? "Выключить бесконечный повтор" : "Включить бесконечный повтор"
-                  : allLoopsInfinite ? "Turn off infinite looping" : "Turn on infinite looping"}
-                onClick={() => void save({ loop_count: loopCountAfterInfiniteToggle(allLoopsInfinite ? LOOP_INFINITE : 0) }, true)}
-                style={{
-                  ...inputStyle,
-                  cursor: saving || !allRebuildEditable ? "default" : "pointer",
-                  background: allLoopsInfinite ? "var(--wc-accent)" : inputStyle.background,
-                  color: allLoopsInfinite ? "var(--wc-accent-fg)" : inputStyle.color,
-                  borderColor: allLoopsInfinite ? "var(--wc-accent)" : inputStyle.borderColor,
-                }}
-              >∞</button></MiniField>
-            </Grid2>
+            <LoopEditor
+              loopCounts={cues.map((cue) => Number(cue.loop_count ?? 0))}
+              disabled={saving || !allRebuildEditable}
+              onChange={(loop_count) => void save({ loop_count }, true)}
+            />
             {onlyAudio && <Grid2><MiniField label="Rate (0.1 – 4×)"><MixedNumberInput state={fieldState(cues, "rate")} mixedLabel={mixedLabel} disabled={saving || !allRebuildEditable} step={0.1} min={0.1} max={4} onCommit={(value) => { if (value != null) void save({ rate: value }, true); }} /></MiniField></Grid2>}
             {!onlyAudio && (
               <Grid2>
@@ -651,12 +644,27 @@ export function MultiCueInspector({ cueIds, reloadToken }: { cueIds: string[]; r
     const selectedBusValue = patchState.kind === "mixed"
       ? MIXED
       : (activePatch?.kind === "main" ? "" : uniformValue(patchState) ?? "");
+    const normalizable = cues.filter((cue) => canNormalizeCue(cue.cue_type));
+    const [first, ...others] = normalizable;
+    const changed = async () => {
+      await onNormalizationChanged();
+      if (selectionRef.current === selectionKey) await load(false);
+    };
+    const queueAll = (options: NormalizationOptions) => {
+      for (const cue of normalizable) void enqueueCueNormalization(cue, options, changed);
+    };
     return (
       <>
         {!allRebuildEditable && <DisabledHint>{rebuildHint}</DisabledHint>}
         <Field label={t("audioBusUi.bus")}><Select style={inputStyle} value={selectedBusValue} disabled={saving || !allRebuildEditable} onChange={(event) => { if (event.target.value !== MIXED) void save({ output_patch_id: event.target.value || null }, true); }}><option value={MIXED} disabled>{mixedLabel}</option><option value="">{t("audioBusUi.main")}</option>{patches.filter((patch) => patch.kind === "aux" && patch.enabled).map((patch) => <option key={patch.id} value={patch.id}>{patch.name}</option>)}</Select></Field>
         <Field label="Volume (dB)"><MixedSliderNumber state={volume} mixedLabel={mixedLabel} disabled={saving} min={-60} max={12} step={0.5} onCommit={(volume_db) => void save({ volume_db })} /></Field>
-        {!types.includes("camera") && <Field label=""><button disabled title={locale === "ru" ? "Нормализация анализирует каждый файл отдельно" : "Normalization analyzes each file separately"} style={{ padding: "4px 10px", background: "var(--wc-bg-app)", border: "1px solid var(--wc-border-strong)", borderRadius: 4, color: "var(--wc-text-faint)", fontSize: 12 }}>{t("sweepUi.normalize")}</button></Field>}
+        {first && <Field label={t("normalization.title")}>
+          <NormalizationSplitButton cues={normalizable} onChanged={changed} onOpenSettings={() => setNormalizationOpen(true)} disabled={saving} />
+        </Field>}
+        {normalizationOpen && first && <NormalizationDialog
+          batch={{ cues: [first, ...others], onApply: queueAll }}
+          onClose={() => setNormalizationOpen(false)}
+        />}
         {pan.kind !== "empty" && <Field label="Pan"><MixedSliderNumber state={pan} mixedLabel={mixedLabel} disabled={saving} min={-1} max={1} step={0.05} onCommit={(panValue) => void save({ pan: panValue })} /></Field>}
         {matrixState.kind === "uniform" && patchState.kind !== "mixed" ? (
           <LevelMatrixGrid cueId={cues[0].id} cueIds={cueIds} matrix={matrixState.value} patchName={activePatch?.name ?? t("audioBusUi.main")} deviceChannels={activePatch?.channels ?? []} disabled={saving} onSave={(level_matrix) => void save({ level_matrix })} />

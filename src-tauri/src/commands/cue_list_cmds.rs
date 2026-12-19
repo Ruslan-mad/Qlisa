@@ -62,6 +62,7 @@ pub fn remove_cue_list(
                 .map_err(|error| error.to_string())?;
         }
     }
+    state.undo_stack.lock().map_err(|error| error.to_string())?.remove_list(target);
     ws.cue_lists.retain(|cl| cl.id != target);
     if was_active {
         ws.active_cue_list_id = ws.cue_lists[0].id;

@@ -13,7 +13,7 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::engine::output_engine::{ContentRequest, LayerStyle, VideoGeometry, VisualCrossfade, VoiceId};
+use crate::engine::output_engine::{ContentRequest, ImageEffect, LayerStyle, VideoGeometry, VisualCrossfade, VisualCrossfadeRoute, VoiceId};
 
 use super::{
     context::{CueContext, CueEvent},
@@ -64,6 +64,7 @@ pub struct ImageCue {
     /// Visual geometry (fit / position / scale / rotation / crop).
     pub geometry: VideoGeometry,
     pub geometry_by_output: HashMap<String, VideoGeometry>,
+    pub image_effect: ImageEffect,
     /// Compositing (stacking layer, base opacity, blend mode).
     pub layer_style: LayerStyle,
     pub crossfade: VisualCrossfade,
@@ -114,6 +115,7 @@ impl ImageCue {
             display_duration_ms: None,
             geometry: VideoGeometry::default(),
             geometry_by_output: HashMap::new(),
+            image_effect: ImageEffect::default(),
             layer_style: LayerStyle::default(),
             output_id: None,
             output_ids: Vec::new(),
@@ -164,11 +166,13 @@ impl ImageCue {
         let voice_id = context.output_engine.show_content_multi_with_geometry(ContentRequest {
             file_path: path,
             is_image: true,
+            image_effect: Some(self.image_effect.clone()),
             playback_rate: 1.0,
             fade_in_ms,
             crossfade: (!self.background_screensaver && context.visual_crossfade_allowed
                 && context.visual_group_order().is_none())
                 .then_some(self.crossfade),
+            automatic_crossfade: context.automatic_visual_crossfade(self.id),
             loop_count: 0,
             initial_seek_action_ms: None,
             start_ms: None,
@@ -299,6 +303,8 @@ impl Cue for ImageCue {
         // so starting it is a reveal.
         if self.preloaded {
             self.state = CueState::Paused;
+            self.play_generation = self.play_generation.wrapping_add(1);
+            self.auto_continue_fired = false;
             return self.resume(context);
         }
 
@@ -395,7 +401,12 @@ impl Cue for ImageCue {
             if self.preloaded {
                 // Held off-screen by a Load Cue — this is the reveal.
                 context.output_engine.set_voice_layer_order(vid, context.visual_group_order());
-                context.output_engine.start_preloaded(vid);
+                if !context.automatic_visual_crossfade(self.id).is_some_and(|fade| {
+                    context.output_engine.crossfade_preloaded(vid, fade, self.layer_style)
+                }) {
+                    context.output_engine.start_preloaded(vid);
+                }
+                context.output_engine.seek_image_effect(vid, 0);
                 self.started_at = Some(now);
                 self.action_started_at = Some(now);
                 self.elapsed_before_pause = Duration::ZERO;
@@ -461,6 +472,9 @@ impl Cue for ImageCue {
             self.action_started_at = Some(now - action_elapsed);
             self.started_at = Some(now - self.pre_wait - action_elapsed);
         }
+        if let Some(voice) = self.active_voice_id {
+            context.output_engine.seek_image_effect(voice, position_ms);
+        }
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -484,6 +498,11 @@ impl Cue for ImageCue {
             }
         }
 
+        if self.active_voice_id.is_some_and(|voice| context.output_engine.is_waiting_for_crossfade_reveal(voice)) {
+            self.action_started_at = Some(Instant::now());
+            return Ok(());
+        }
+
         // Timed images: trigger the visual fade-out that lands on the end of
         // the display duration (mirrors VideoCue's natural-end fade — without
         // it the image hard-cuts to black when image-display-duration expires).
@@ -494,10 +513,10 @@ impl Cue for ImageCue {
                 if let Some(remaining_ms) =
                     eof_fade_remaining_ms(self.action_elapsed(), total, fade.duration_ms)
                 {
-                    self.eof_fade_started = true;
-                    context
-                        .output_engine
-                        .begin_eof_fade_out(voice_id, remaining_ms);
+                    if !context.output_engine.is_automatic_crossfade_outgoing(voice_id) {
+                        self.eof_fade_started = true;
+                        context.output_engine.begin_eof_fade_out(voice_id, remaining_ms);
+                    }
                 }
             }
         }
@@ -510,8 +529,11 @@ impl Cue for ImageCue {
                 .map(Duration::from_millis)
                 .is_some_and(|duration| self.action_elapsed() >= duration)
         {
-            if let Some(voice_id) = self.active_voice_id.take() {
-                context.output_engine.stop_content(voice_id, 0, 0);
+            if let Some(voice_id) = self.active_voice_id {
+                if !context.output_engine.is_automatic_crossfade_outgoing(voice_id) {
+                    self.active_voice_id = None;
+                    context.output_engine.stop_content(voice_id, 0, 0);
+                }
             }
         }
         Ok(())
@@ -582,6 +604,17 @@ impl Cue for ImageCue {
     // Runtime helpers
     // -----------------------------------------------------------------------
 
+    fn visual_crossfade_settings(&self) -> Option<(VisualCrossfade, VisualCrossfadeRoute<'_>)> {
+        if self.background_screensaver || self.file_path.as_ref()?.as_os_str().is_empty() {
+            return None;
+        }
+        Some((self.crossfade, VisualCrossfadeRoute {
+            output_id: self.output_id.as_deref(),
+            output_ids: &self.output_ids,
+            layer_style: self.layer_style,
+        }))
+    }
+
     fn playing_voice_id(&self) -> Option<CueId> {
         self.active_voice_id
     }
@@ -610,11 +643,20 @@ impl Cue for ImageCue {
         if let Some(overrides) = patch.geometry_by_output {
             self.geometry_by_output = overrides;
         }
+        if let Some(effect) = patch.image_effect {
+            self.image_effect = effect;
+        }
         if let Some(mut layer_style) = patch.layer_style {
             if !patch.layer_style_black_bars_explicit {
                 layer_style.black_bars = self.layer_style.black_bars;
             }
             self.layer_style = layer_style;
+        }
+    }
+
+    fn refresh_live_visual(&mut self, context: &CueContext) {
+        if let Some(voice) = self.active_voice_id {
+            context.output_engine.set_image_effect(voice, &self.image_effect);
         }
     }
 
@@ -698,6 +740,7 @@ impl Cue for ImageCue {
             "display_duration_ms": self.display_duration_ms,
             "geometry": self.geometry,
             "geometry_by_output": self.geometry_by_output,
+            "image_effect": self.image_effect,
             "output_id": self.output_id,
             "output_ids": self.output_ids,
             "layer_style": self.layer_style,
@@ -785,6 +828,12 @@ impl CueFactory for ImageCueFactory {
             if let Ok(overrides) = serde_json::from_value::<HashMap<String, VideoGeometry>>(g.clone()) {
                 cue.geometry_by_output = overrides;
             }
+        }
+        if let Some(effect) = value.get("image_effect")
+            .and_then(|effect| serde_json::from_value::<ImageEffect>(effect.clone()).ok())
+            .filter(|effect| effect.validate().is_ok())
+        {
+            cue.image_effect = effect;
         }
         cue.output_id = value
             .get("output_id")

@@ -60,6 +60,7 @@ use winit::window::{Fullscreen, Window, WindowAttributes, WindowId, WindowLevel}
 use super::fade;
 use super::slot;
 use super::color_correction::ColorCorrection;
+use super::image_effect::ImageEffectUniforms;
 use super::types::{LayerOrderKey, LayerStyle, MpvCtx, VideoGeometry};
 use super::PipelineState;
 use super::VoiceId;
@@ -90,6 +91,7 @@ pub(crate) struct RenderShared {
     pub warp: Mutex<Option<[f32; 9]>>,
     pub warp_dirty: AtomicBool,
     pub overlay_dirty: AtomicBool,
+    image_effect_supported: AtomicBool,
     /// A network-only pipeline renders while its backing native window stays
     /// hidden.  This must not be conflated with `visible`: committing a frame
     /// to a hidden Wayland surface can map an operator-visible window.
@@ -258,6 +260,7 @@ impl RenderRuntime {
                 warp: Mutex::new(None),
                 warp_dirty: AtomicBool::new(false),
                 overlay_dirty: AtomicBool::new(false),
+                image_effect_supported: AtomicBool::new(false),
                 network_capture_active: AtomicBool::new(false),
                 monitor_capture_active: AtomicBool::new(false),
             }),
@@ -341,6 +344,9 @@ impl RenderRuntime {
     pub(super) fn mark_overlay_dirty(&self) {
         self.shared.overlay_dirty.store(true, Ordering::Relaxed);
         self.wake();
+    }
+    pub(super) fn image_effect_supported(&self) -> bool {
+        self.shared.image_effect_supported.load(Ordering::Acquire)
     }
     pub(super) fn set_text_overlay_active(&self, v: bool) {
         self.shared.text_overlay_active.store(v, Ordering::Relaxed);
@@ -1780,12 +1786,12 @@ fn free_render_context(lib: &MpvLib, context: *mut c_void) {
     }
 }
 
-/// Wait for renderer work, or return `true` as soon as shutdown is requested.
+/// Wait for renderer work and report shutdown and whether the wake was signalled.
 /// Keeping this small primitive separate makes the wake/stop lifecycle testable
 /// without creating a native window, GL context, or libmpv instance.
-fn wait_for_render_wake_or_shutdown(shared: &RenderShared, timeout: Duration) -> bool {
+fn wait_for_render_wake_or_shutdown(shared: &RenderShared, timeout: Duration) -> (bool, bool) {
     if shared.shutting_down.load(Ordering::Acquire) {
-        return true;
+        return (true, false);
     }
     let (lock, cvar) = shared.signal.as_ref();
     let mut ready = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1795,8 +1801,8 @@ fn wait_for_render_wake_or_shutdown(shared: &RenderShared, timeout: Duration) ->
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         ready = next;
     }
-    *ready = false;
-    shared.shutting_down.load(Ordering::Acquire)
+    let signalled = std::mem::take(&mut *ready);
+    (shared.shutting_down.load(Ordering::Acquire), signalled)
 }
 
 const MONITOR_MAX_CAPTURE_FPS: u32 = 30;
@@ -1959,8 +1965,6 @@ fn render_thread_main(
         gl_version.major,
         gl_version.minor
     );
-    let _ = ready_tx.send(Ok(()));
-
     // ── 10. Update callback ───────────────────────────────────────────────────
     let signal_ptr = Arc::as_ptr(&runtime.shared.signal) as *mut c_void;
     unsafe {
@@ -1982,9 +1986,18 @@ fn render_thread_main(
     // Layer compositor state: the overlay context (timer OSD / Text Cue /
     // test patterns) renders into its own target like every video slot; the
     // ping-pong pair accumulates the blend stack.
-    let (composite_program, composite_vao) = build_composite_shader(&gl)?;
+    let (composite_program, composite_vao) = build_composite_shader(&gl, false)?;
     let (blit_program, blit_vao) = build_blit_shader(&gl)?;
     let (geometry_program, geometry_vao) = build_geometry_shader(&gl)?;
+    let image_effect_pipeline = match build_composite_shader(&gl, true) {
+        Ok(pipeline) => Some(pipeline),
+        Err(error) => {
+            log::warn!("[render] Image Cue effects unavailable: {error}");
+            None
+        }
+    };
+    runtime.shared.image_effect_supported.store(image_effect_pipeline.is_some(), Ordering::Release);
+    let _ = ready_tx.send(Ok(()));
     let mut overlay_target: Option<WarpTarget> = None;
     let mut slot_targets: Vec<Option<WarpTarget>> = Vec::new();
     let mut slot_valid: Vec<bool> = Vec::new();
@@ -2022,6 +2035,7 @@ fn render_thread_main(
     }
     #[cfg(target_os = "linux")]
     let mut last_present = std::time::Instant::now();
+    let mut previous_animation = false;
 
     'render: loop {
         if runtime.is_shutting_down() {
@@ -2087,16 +2101,20 @@ fn render_thread_main(
             .ok()
             .map(|s| s.current_alpha != s.target_alpha)
             .unwrap_or(false);
+        let visible = runtime.shared.visible.load(Ordering::Relaxed)
+            || runtime.shared.network_capture_active.load(Ordering::Relaxed);
         let slots_animating = slots.iter().any(|s| {
             s.state
                 .lock()
-                .map(|st| st.anim.is_animating())
+                .map(|st| st.anim.is_animating() || (visible && st.image_effect_is_animating()))
                 .unwrap_or(false)
         });
         let needs_animation = master_animating
             || operator_ftb_animating
             || slots_animating
             || runtime.external_animating();
+        let animation_just_settled = !needs_animation && previous_animation;
+        previous_animation = needs_animation;
         let mut timeout = if needs_animation {
             Duration::from_millis(16)
         } else {
@@ -2112,14 +2130,16 @@ fn render_thread_main(
             timeout = timeout.min(monitor_wait);
         }
 
-        if wait_for_render_wake_or_shutdown(&runtime.shared, timeout) {
+        let (shutdown, signalled) = wait_for_render_wake_or_shutdown(&runtime.shared, timeout);
+        if shutdown {
             break 'render;
         }
 
         // Apply pending resize from the event loop / window backend.
         let new_w = runtime.shared.width.load(Ordering::Relaxed).max(1);
         let new_h = runtime.shared.height.load(Ordering::Relaxed).max(1);
-        if new_w != w_px || new_h != h_px {
+        let resized = new_w != w_px || new_h != h_px;
+        if resized {
             surface.resize(
                 &ctx,
                 NonZeroU32::new(new_w).unwrap(),
@@ -2158,7 +2178,7 @@ fn render_thread_main(
         // check for fresh frames.  Ticks must run even while hidden so stop
         // fades can finish, but rendering below is gated on visibility.
         let slots = slot_snapshot(&slot_registry);
-        struct LayerDraw {
+        struct LayerDraw<'a> {
             slot_index: usize,
             layer_key: LayerOrderKey,
             opacity: f32,
@@ -2167,9 +2187,11 @@ fn render_thread_main(
             geometry: VideoGeometry,
             source_aspect: f32,
             source_rotation: u32,
+            image_effect: Option<ImageEffectDraw>,
             presentation_requested: bool,
             presentation_frame: Option<PresentationFrame>,
             has_new_frame: bool,
+            refresh_frame: &'a AtomicBool,
             render_ctx: *mut c_void,
         }
         let mut layers: Vec<LayerDraw> = Vec::with_capacity(slots.len());
@@ -2183,7 +2205,8 @@ fn render_thread_main(
                 continue;
             }
             let sflags = unsafe { (lib.mpv_render_context_update)(rc) };
-            let s_new_frame = sflags & MPV_RENDER_UPDATE_FRAME != 0;
+            let s_new_frame = s.refresh_frame.load(Ordering::Acquire)
+                || sflags & MPV_RENDER_UPDATE_FRAME != 0;
             let (opacity, _still_animating) = slot::tick_slot(s);
             let Some((
                 voice,
@@ -2193,6 +2216,7 @@ fn render_thread_main(
                 geometry,
                 source_aspect,
                 source_rotation,
+                image_effect,
                 presentation_layout,
             )) = s.state.lock().ok().map(|st| {
                 (
@@ -2203,6 +2227,12 @@ fn render_thread_main(
                     st.geometry,
                     st.source_aspect as f32,
                     st.source_rotation,
+                    st.image_effect.as_ref().filter(|playback| playback.effect.is_active()).map(|playback| {
+                        ImageEffectDraw {
+                            uniforms: playback.uniforms(st.source_aspect as f32),
+                            black_bars: st.black_bars,
+                        }
+                    }),
                     st.presentation_video_layout,
                 )
             })
@@ -2225,10 +2255,12 @@ fn render_thread_main(
                 geometry,
                 source_aspect,
                 source_rotation,
+                image_effect,
                 presentation_requested: presentation_layout.is_some(),
                 presentation_frame: presentation_layout
                     .and_then(|layout| presentation_frame(layout, w_px, h_px)),
                 has_new_frame: s_new_frame,
+                refresh_frame: &s.refresh_frame,
                 render_ctx: rc,
             });
         }
@@ -2286,6 +2318,9 @@ fn render_thread_main(
         // mpv, no animation, no active layers or overlay work.  Text/timer
         // overlays render unconditionally (mpv does not signal OSD-only
         // changes in idle mode).
+        let settled_image_layers = !layers.is_empty()
+            && layers.iter().all(|layer| layer.image_effect.is_some())
+            && !capture_active && !signalled && !resized && !animation_just_settled;
         if !has_frame
             && !any_slot_frame
             && alpha == 0
@@ -2295,7 +2330,7 @@ fn render_thread_main(
             && !needs_animation
             && !external_animating
             && !external_dirty
-            && layers.is_empty()
+            && (layers.is_empty() || settled_image_layers)
             && !external_active
             && !monitor_capture_due
         {
@@ -2472,6 +2507,7 @@ fn render_thread_main(
                 continue;
             }
             if let Some(Some(t)) = slot_targets.get(l.slot_index) {
+                l.refresh_frame.store(false, Ordering::Release);
                 let mut fbo = MpvOpenglFbo {
                     fbo: t.fbo.0.get() as i32,
                     w: t.w as i32,
@@ -2565,6 +2601,7 @@ fn render_thread_main(
                     false,
                     None,
                     None,
+                    None,
                     w_px,
                     h_px,
                     dst_fbo,
@@ -2581,7 +2618,7 @@ fn render_thread_main(
                 let Some(Some(layer_t)) = slot_targets.get(layer.slot_index) else {
                     continue;
                 };
-                let crop_mask = layer.geometry.has_crop().then_some(CropMask {
+                let crop_mask = (layer.geometry.has_crop() || layer.image_effect.is_some()).then_some(CropMask {
                     geometry: layer.geometry,
                     source_aspect: layer.source_aspect,
                     source_rotation: layer.source_rotation,
@@ -2589,10 +2626,15 @@ fn render_thread_main(
                         .presentation_frame
                         .map(|frame| frame.width as f32 / frame.height.max(1) as f32),
                 });
+                let (program, vao) = if layer.image_effect.is_some() {
+                    image_effect_pipeline.unwrap_or((composite_program, composite_vao))
+                } else {
+                    (composite_program, composite_vao)
+                };
                 draw_composite_pass(
                     &gl,
-                    composite_program,
-                    composite_vao,
+                    program,
+                    vao,
                     backdrop_tex,
                     layer_t.tex,
                     layer.blend_mode,
@@ -2603,6 +2645,7 @@ fn render_thread_main(
                     layer
                         .presentation_frame
                         .map(|frame| frame.uv_rect(w_px, h_px)),
+                    layer.image_effect,
                     w_px,
                     h_px,
                     dst_fbo,
@@ -2625,6 +2668,7 @@ fn render_thread_main(
                         1.0,
                         ColorCorrection::default(),
                         true,
+                        None,
                         None,
                         None,
                         w_px,
@@ -2813,6 +2857,12 @@ fn render_thread_main(
         }
     }
 
+    if let Some((program, vao)) = image_effect_pipeline {
+        unsafe {
+            gl.delete_vertex_array(vao);
+            gl.delete_program(program);
+        }
+    }
     Ok(())
 }
 
@@ -3548,6 +3598,12 @@ struct CropMask {
     output_aspect: Option<f32>,
 }
 
+#[derive(Clone, Copy)]
+struct ImageEffectDraw {
+    uniforms: ImageEffectUniforms,
+    black_bars: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PresentationFrame {
     x: u32,
@@ -3710,7 +3766,7 @@ fn crop_mask_source_uv(point: [f32; 2], layout: CropMaskLayout) -> [f32; 2] {
     [(q[0] - 0.5) / layout.source_aspect + 0.5, q[1]]
 }
 
-fn build_composite_shader(gl: &glow::Context) -> Result<(glow::Program, glow::VertexArray)> {
+fn build_composite_shader(gl: &glow::Context, image_effect: bool) -> Result<(glow::Program, glow::VertexArray)> {
     const VERT: &str = r#"
 #version 150 core
 const vec2 POS[3] = vec2[3](vec2(-1,-1), vec2(3,-1), vec2(-1,3));
@@ -3723,6 +3779,7 @@ void main() {
     let frag = format!(
         r#"
 #version 150 core
+{}
 uniform sampler2D u_backdrop;
 uniform sampler2D u_layer;
 uniform int   u_blend_mode;
@@ -3749,8 +3806,27 @@ vec2 crop_source_uv(vec2 p) {{
     vec2 q = vec2(c * scaled.x + s * scaled.y, -s * scaled.x + c * scaled.y);
     return vec2(q.x / u_crop_aspect.x + 0.5, q.y + 0.5);
 }}
+#ifdef IMAGE_EFFECT
+uniform int u_fx_black_bars;
+{}
+
+bool inside_source(vec2 uv) {{
+    return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
+}}
+
+vec4 sample_image_effect(vec2 uv) {{
+    if (u_crop_source_valid == 0 || u_crop.x + u_crop.y >= 1.0 || u_crop.z + u_crop.w >= 1.0) return vec4(0.0);
+    vec2 source = crop_source_uv(vec2(uv.x, 1.0 - uv.y));
+    if (!inside_source(source)) return vec4(0.0, 0.0, 0.0, float(u_fx_black_bars));
+    if (source.x < u_crop.x || source.x > 1.0 - u_crop.y || source.y < u_crop.z || source.y > 1.0 - u_crop.w) return vec4(0.0);
+    return imageFxSample(u_layer, source, true);
+}}
+#endif
 void main() {{
     vec4 b = texture(u_backdrop, v_uv);
+    #ifdef IMAGE_EFFECT
+    vec4 s = sample_image_effect(v_uv);
+    #else
     vec2 layer_uv = v_uv;
     vec4 s;
     if (u_presentation_enabled != 0) {{
@@ -3785,6 +3861,7 @@ void main() {{
     // blend_channel and the source-over equations below use straight RGB.
     // External frame layers use their own upload contract and leave this off.
     if (u_layer_premultiplied != 0 && s.a > 0.0) s.rgb /= s.a;
+    #endif
     if ((any(greaterThan(abs(u_color_tones), vec4(0.00001)))
          || any(greaterThan(abs(u_color_saturation_brightness), vec2(0.00001))))
          && s.a > 0.0) {{
@@ -3803,9 +3880,11 @@ void main() {{
     color = vec4(rgb, ao);
 }}
 "#,
+        if image_effect { "#define IMAGE_EFFECT" } else { "" },
         format!("{}\n{}", super::blend::GLSL_BLEND_FN, ColorCorrection::GLSL_APPLY),
+        if image_effect { include_str!("../../../../src/components/Inspector/imageEffect.glsl") } else { "" },
     );
-    build_program(gl, VERT, &frag, "composite")
+    build_program(gl, VERT, &frag, if image_effect { "image effect composite" } else { "composite" })
 }
 
 /// Receiver frames need an output-sized transparent layer before blending so
@@ -3915,37 +3994,43 @@ fn build_program(
     name: &str,
 ) -> Result<(glow::Program, glow::VertexArray)> {
     unsafe {
-        let vs = gl
-            .create_shader(glow::VERTEX_SHADER)
-            .map_err(|e| anyhow!("{e}"))?;
-        gl.shader_source(vs, vert);
-        gl.compile_shader(vs);
-        if !gl.get_shader_compile_status(vs) {
-            return Err(anyhow!("{name} vert: {}", gl.get_shader_info_log(vs)));
-        }
-
-        let fs = gl
-            .create_shader(glow::FRAGMENT_SHADER)
-            .map_err(|e| anyhow!("{e}"))?;
-        gl.shader_source(fs, frag);
-        gl.compile_shader(fs);
-        if !gl.get_shader_compile_status(fs) {
-            return Err(anyhow!("{name} frag: {}", gl.get_shader_info_log(fs)));
-        }
-
         let prog = gl.create_program().map_err(|e| anyhow!("{e}"))?;
-        gl.attach_shader(prog, vs);
-        gl.attach_shader(prog, fs);
-        gl.link_program(prog);
-        if !gl.get_program_link_status(prog) {
-            return Err(anyhow!("{name} link: {}", gl.get_program_info_log(prog)));
-        }
-        gl.detach_shader(prog, vs);
-        gl.delete_shader(vs);
-        gl.detach_shader(prog, fs);
-        gl.delete_shader(fs);
-
-        let vao = gl.create_vertex_array().map_err(|e| anyhow!("{e}"))?;
+        let result = (|| {
+            let mut attached_shaders = [None; 2];
+            for (index, (stage, source, label)) in
+                [(glow::VERTEX_SHADER, vert, "vert"), (glow::FRAGMENT_SHADER, frag, "frag")].into_iter().enumerate()
+            {
+                let shader = gl.create_shader(stage).map_err(|e| anyhow!("{e}"))?;
+                gl.shader_source(shader, source);
+                gl.compile_shader(shader);
+                let success = gl.get_shader_compile_status(shader);
+                let error = (!success).then(|| gl.get_shader_info_log(shader));
+                if success {
+                    gl.attach_shader(prog, shader);
+                    attached_shaders[index] = Some(shader);
+                }
+                // OpenGL defers deletion while the shader is attached.
+                gl.delete_shader(shader);
+                if let Some(error) = error {
+                    return Err(anyhow!("{name} {label}: {error}"));
+                }
+            }
+            gl.link_program(prog);
+            if !gl.get_program_link_status(prog) {
+                return Err(anyhow!("{name} link: {}", gl.get_program_info_log(prog)));
+            }
+            for shader in attached_shaders.into_iter().flatten() {
+                gl.detach_shader(prog, shader);
+            }
+            gl.create_vertex_array().map_err(|e| anyhow!("{e}"))
+        })();
+        let vao = match result {
+            Ok(vao) => vao,
+            Err(error) => {
+                gl.delete_program(prog);
+                return Err(error);
+            }
+        };
         log::info!("[render] {name} shader compiled");
         Ok((prog, vao))
     }
@@ -3965,6 +4050,7 @@ fn draw_composite_pass(
     layer_premultiplied: bool,
     crop_mask: Option<CropMask>,
     presentation_rect: Option<[f32; 4]>,
+    image_effect: Option<ImageEffectDraw>,
     w: u32,
     h: u32,
     dst_fbo: glow::Framebuffer,
@@ -4065,6 +4151,22 @@ fn draw_composite_pass(
                 gl.uniform_2_f32(Some(&loc), transform.source_aspect, transform.output_aspect);
             }
         }
+        if let Some(effect) = image_effect {
+            let count = effect.uniforms.count;
+            if let Some(loc) = gl.get_uniform_location(program, "uFxCount") {
+                gl.uniform_1_i32(Some(&loc), count as i32);
+            }
+            for (name, value) in ["uFx0[0]", "uFx1[0]", "uFx2[0]", "uFx3[0]", "uFx4[0]", "uFx5[0]", "uFx6[0]", "uFx7[0]", "uFx8[0]"]
+                .into_iter().zip(effect.uniforms.columns)
+            {
+                if let Some(loc) = gl.get_uniform_location(program, name) {
+                    gl.uniform_4_f32_slice(Some(&loc), value[..count].as_flattened());
+                }
+            }
+            if let Some(loc) = gl.get_uniform_location(program, "u_fx_black_bars") {
+                gl.uniform_1_i32(Some(&loc), i32::from(effect.black_bars));
+            }
+        }
         gl.bind_vertex_array(Some(vao));
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
         gl.bind_vertex_array(None);
@@ -4073,6 +4175,231 @@ fn draw_composite_pass(
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, None);
         gl.use_program(None);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "benchmarks a hidden Windows OpenGL surface"]
+fn native_image_effect_composite_gpu_time_1080p() {
+    use super::{GlintShape, ImageEffect, ImageEffectKind, ImageEffectParams};
+
+    let app = super::native_output_test_app();
+    let runtime = RenderRuntime::new();
+    let (rwh, rdh, _, _) = create_native_window(app.handle(), Arc::clone(&runtime)).unwrap();
+    let display = create_display(rdh, rwh).unwrap();
+    let config_template = ConfigTemplateBuilder::new().compatible_with_native_window(rwh).with_alpha_size(8).build();
+    let config = unsafe { display.find_configs(config_template).unwrap().next().unwrap() };
+    let context_attrs = ContextAttributesBuilder::new().with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3)))).build(Some(rwh));
+    let ctx = unsafe { display.create_context(&config, &context_attrs).unwrap() };
+    let attrs = SurfaceAttributesBuilder::<WindowSurface>::new()
+        .build(rwh, NonZeroU32::new(128).unwrap(), NonZeroU32::new(72).unwrap());
+    let surface = unsafe { display.create_window_surface(&config, &attrs).unwrap() };
+    let _current = ctx.make_current(&surface).unwrap();
+    let gl = unsafe { glow::Context::from_loader_function_cstr(|name| display.get_proc_address(name).cast()) };
+    eprintln!("OpenGL renderer: {}", unsafe { gl.get_parameter_string(glow::RENDERER) });
+    let plain = build_composite_shader(&gl, false).unwrap();
+    let effects = build_composite_shader(&gl, true).unwrap();
+
+    let (width, height) = (1920, 1080);
+    let mut targets = [None, None, None];
+    for (index, target) in targets.iter_mut().enumerate() {
+        ensure_warp_target(&gl, target, width, height).unwrap();
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.as_ref().unwrap().fbo));
+            gl.clear_color(0.1 * index as f32, 0.3, 0.7, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+    }
+    let [backdrop, image, target] = targets.map(Option::unwrap);
+    let aspect = width as f32 / height as f32;
+    let mask = CropMask { geometry: VideoGeometry::default(), source_aspect: aspect, source_rotation: 0, output_aspect: None };
+    let params = |kind| ImageEffectParams { kind, duration_ms: 1000, strength: 1.0, ..Default::default() };
+    let draw = |effect: &ImageEffect, elapsed: Duration| {
+        let fx = effect.is_active().then(|| ImageEffectDraw {
+            uniforms: effect.uniforms(elapsed, aspect),
+            black_bars: false,
+        });
+        let (program, vao) = if fx.is_some() { effects } else { plain };
+        draw_composite_pass(
+            &gl, program, vao, backdrop.tex, image.tex, 0, 1.0, ColorCorrection::default(),
+            true, fx.map(|_| mask), None, fx, width, height, target.fbo,
+        );
+    };
+
+    // At a PNG-style transparent edge, softening must retain the red and the
+    // original alpha. A prior full vignette must keep the same pixel dark.
+    unsafe {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(backdrop.fbo));
+        gl.clear_color(0.0, 0.0, 0.0, 0.0);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(image.fbo));
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        gl.enable(glow::SCISSOR_TEST);
+        gl.scissor(width as i32 / 2, 0, width as i32 / 2, height as i32);
+        gl.clear_color(1.0, 0.0, 0.0, 1.0);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        gl.disable(glow::SCISSOR_TEST);
+    }
+    let read_pixel = |x: i32, y: i32| {
+        let mut rgba = [0; 4];
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
+            gl.read_pixels(x, y, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(&mut rgba));
+        }
+        rgba
+    };
+    let middle_x = width as i32 / 2;
+    let middle_y = height as i32 / 2;
+    let pixel = |x| read_pixel(x, middle_y);
+    let focus = params(ImageEffectKind::FocusBreathe);
+    draw(&ImageEffect { primary: focus, ..Default::default() }, Duration::from_millis(500));
+    assert_eq!(pixel(width as i32 / 2 - 1), [0, 0, 0, 0]);
+    assert_eq!(pixel(width as i32 / 2), [255, 0, 0, 255]);
+    draw(&ImageEffect {
+        primary: ImageEffectParams { center_x: 0.0, center_y: 0.0, repeat: false, ..params(ImageEffectKind::Vignette) },
+        additional: vec![focus],
+    }, Duration::from_millis(500));
+    assert_eq!(pixel(width as i32 / 2), [0, 0, 0, 255]);
+
+    unsafe {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(image.fbo));
+        gl.clear_color(0.0, 0.0, 0.0, 1.0);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+    let mut glint = ImageEffect {
+        primary: ImageEffectParams {
+            repeat: false,
+            glint_shape: Some(GlintShape::Circle),
+            glint_blur: 0.0,
+            color_from: Some("#FF4020".to_string().try_into().unwrap()),
+            ..params(ImageEffectKind::Glint)
+        },
+        ..Default::default()
+    };
+    let highlighted = [255, 64, 32, 255];
+    let dark = [0, 0, 0, 255];
+    let mid_pass = Duration::from_millis(500);
+    draw(&glint, mid_pass);
+    // At 16:9 this circle must cover equal pixel distances on both axes.
+    assert_eq!(read_pixel(middle_x + 110, middle_y), highlighted);
+    assert_eq!(read_pixel(middle_x, middle_y + 110), highlighted);
+    assert_eq!(read_pixel(middle_x + 190, middle_y), dark);
+    assert_eq!(read_pixel(middle_x, middle_y + 190), dark);
+    glint.primary.glint_blur = 1.0;
+    draw(&glint, mid_pass);
+    assert!((10..170).contains(&pixel(middle_x + 110)[0]));
+    draw(&glint, Duration::from_millis(1100));
+    assert!(pixel((width as f32 * 0.93) as i32)[0] > 245);
+    glint.primary.glint_shape = Some(GlintShape::Star);
+    glint.primary.glint_blur = 0.0;
+    draw(&glint, mid_pass);
+    assert_eq!(read_pixel(middle_x, middle_y + 120), highlighted);
+    assert_eq!(pixel(middle_x + 120), dark);
+    glint.primary.glint_shape = Some(GlintShape::Oval);
+    glint.primary.glint_angle_deg = 90.0;
+    draw(&glint, mid_pass);
+    assert_eq!(pixel(middle_x + 120), highlighted);
+    assert_eq!(read_pixel(middle_x, middle_y + 120), dark);
+    glint.primary.repeat = true;
+    draw(&glint, Duration::ZERO);
+    assert_eq!(pixel(0), dark);
+
+    unsafe {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(backdrop.fbo));
+        gl.clear_color(0.1, 0.3, 0.5, 1.0);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(image.fbo));
+        gl.enable(glow::SCISSOR_TEST);
+        for column in 0..12 {
+            for row in 0..9 {
+                gl.scissor(column * 160, row * 120, 160, 120);
+                gl.clear_color(column as f32 / 12.0, row as f32 / 9.0, (column + row) as f32 / 20.0, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+        }
+        gl.disable(glow::SCISSOR_TEST);
+    }
+    let signature = |effect: &ImageEffect, time: Duration| {
+        draw(effect, time);
+        let mut pixels = Vec::new();
+        for y in 1..8 {
+            for x in 1..12 {
+                pixels.push(read_pixel(width as i32 * x / 12, height as i32 * y / 8));
+            }
+        }
+        pixels
+    };
+    let random = |kind, random_seed| ImageEffectParams { random_motion: true, random_seed, ..params(kind) };
+    let begin = Duration::from_secs(1);
+    let just_before = begin - Duration::from_micros(1);
+    for kind in [ImageEffectKind::Pan, ImageEffectKind::Lens, ImageEffectKind::Spotlight, ImageEffectKind::OldFilm] {
+        let mut effect = ImageEffect { primary: random(kind, 0xff_fffe), ..Default::default() };
+        let first = signature(&effect, Duration::from_millis(233));
+        effect.primary.random_seed += 1;
+        let second = signature(&effect, Duration::from_millis(233));
+        assert!(first != second, "adjacent 24-bit seeds did not change {kind:?}");
+        assert!(first == signature(&ImageEffect { primary: random(kind, 0xff_fffe), ..Default::default() }, Duration::from_millis(233)),
+            "seeking back changed the seeded output for {kind:?}");
+        let from = signature(&effect, just_before);
+        let to = signature(&effect, begin);
+        assert!(from.iter().flatten().zip(to.iter().flatten()).all(|(a, b)| a.abs_diff(*b) <= 4),
+            "visible seam at the cycle boundary for {kind:?}");
+        effect.primary.repeat = false;
+        assert!(signature(&effect, begin) == signature(&effect, 2 * begin), "{kind:?} did not hold its final frame");
+    }
+    for glint_shape in [GlintShape::Strip, GlintShape::Oval, GlintShape::Circle, GlintShape::Star] {
+        let effect = ImageEffect {
+            primary: ImageEffectParams { glint_shape: Some(glint_shape), glint_size: 0.26, ..random(ImageEffectKind::Glint, 53) },
+            ..Default::default()
+        };
+        assert!(signature(&effect, just_before) == signature(&effect, begin), "glint seam for {glint_shape:?}");
+        assert!(signature(&effect, mid_pass) != signature(&effect, begin + mid_pass), "glint did not change cycle for {glint_shape:?}");
+    }
+
+    const WARMUP: u32 = 12;
+    const SAMPLES: u32 = 48;
+    use ImageEffectKind::{Breathe, FocusBreathe, Glint, Glow, Lens, None as NoEffect, Pan, Vignette, Wave};
+    let scenarios: &[(&str, ImageEffectKind, &[ImageEffectKind], bool)] = &[
+        ("None", NoEffect, &[], false),
+        ("Breathe + Wave + Vignette", Breathe, &[Wave, Vignette], false),
+        ("Pan + Lens + Glint", Pan, &[Lens, Glint], false),
+        ("Random Pan + Lens + Glint", Pan, &[Lens, Glint], true),
+        ("Glow", Glow, &[], false),
+        ("Focus", FocusBreathe, &[], false),
+        ("Glow + Focus + Glow", Glow, &[FocusBreathe, Glow], false),
+    ];
+    for (name, primary, additional, random_motion) in scenarios {
+        let effect = ImageEffect {
+            primary: ImageEffectParams { random_motion: *random_motion, ..params(*primary) },
+            additional: additional.iter().copied().enumerate().map(|(index, kind)| ImageEffectParams {
+                random_motion: *random_motion, random_seed: index as u32 + 2, ..params(kind)
+            }).collect(),
+        };
+        let run = |iteration: u32| draw(&effect, Duration::from_millis(u64::from(iteration) * 1000 / u64::from(SAMPLES)));
+        for iteration in 0..WARMUP { run(iteration); }
+        unsafe {
+            gl.finish();
+            let query = gl.create_query().unwrap();
+            gl.begin_query(glow::TIME_ELAPSED, query);
+            for iteration in 0..SAMPLES { run(iteration); }
+            gl.end_query(glow::TIME_ELAPSED);
+            let time = gl.get_query_parameter_u32(query, glow::QUERY_RESULT);
+            gl.delete_query(query);
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+            assert!(time > 0);
+            eprintln!("{name}: {:.3} ms/draw (1080p, {SAMPLES} draws)", f64::from(time) / f64::from(SAMPLES) / 1e6);
+        }
+    }
+    unsafe {
+        for (program, vao) in [plain, effects] {
+            gl.delete_vertex_array(vao);
+            gl.delete_program(program);
+        }
+        for target in [backdrop, image, target] {
+            gl.delete_framebuffer(target.fbo);
+            gl.delete_texture(target.tex);
+        }
     }
 }
 
@@ -4555,7 +4882,7 @@ mod tests {
 
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         runtime.request_shutdown();
-        assert!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap().0);
         waiter.join().unwrap();
         assert!(runtime.is_shutting_down());
     }

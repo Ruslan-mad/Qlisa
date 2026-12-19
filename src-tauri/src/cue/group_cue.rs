@@ -17,7 +17,7 @@ use crate::engine::ring_command::FadeCurve as EngineFadeCurve;
 use super::{
     context::{CueContext, CueEvent},
     registry::CueRegistry,
-    traits::{Cue, CueFactory},
+    traits::{estimated_visual_crossfade, plan_visual_crossfade, Cue, CueFactory},
     types::{
         ContinueMode, CueColor, CueId, CueState, CueType, FadeSpec, GroupMode,
         NumberStartStopMode,
@@ -965,6 +965,15 @@ impl GroupCue {
     /// Fire the next sequential child after `after_id` (or the first child if
     /// `after_id` is `None`).
     fn fire_next_sequential(&mut self, ctx: &CueContext, after_id: Option<CueId>) -> Result<()> {
+        self.fire_next_sequential_with_overlap(ctx, after_id, None)
+    }
+
+    fn fire_next_sequential_with_overlap(
+        &mut self,
+        ctx: &CueContext,
+        after_id: Option<CueId>,
+        overlap: Option<(CueId, crate::engine::output_engine::AutomaticVisualCrossfade)>,
+    ) -> Result<()> {
         // Any call that advances the internal playhead supersedes the old
         // timer (in particular, a manual GO while a post-wait is pending).
         self.seq_post_wait_until = None;
@@ -975,32 +984,16 @@ impl GroupCue {
                 }
             }
         }
-        let first_idx = match after_id {
-            None => 0,
-            Some(prev_id) => {
-                match self.children.iter().position(|c| c.id() == prev_id) {
-                    Some(i) => i + 1,
-                    None => return Ok(()),
-                }
+        let Some(next_idx) = self.next_sequential_index(after_id) else {
+            if after_id.is_none() || self.children.iter().any(|child| Some(child.id()) == after_id) {
+                self.seq_done = true;
             }
-        };
-
-        let next_idx = (first_idx..self.children.len())
-            .find(|&idx| !self.children[idx].is_disabled());
-        let Some(next_idx) = next_idx else {
-            // Playlist with loop wraps back to the first child instead of ending.
-            if self.mode == GroupMode::Playlist
-                && self.playlist_loop
-                && self.children.iter().any(|child| !child.is_disabled())
-            {
-                return self.fire_next_sequential(ctx, None);
-            }
-            self.seq_done = true;
             return Ok(());
         };
 
         let child_id = self.children[next_idx].id();
         self.seq_current_id = Some(child_id);
+        let fade_ctx = overlap.map(|(_, fade)| ctx.with_automatic_visual_crossfade(child_id, fade));
         let as_slide = self.presentation_mode && self.mode == GroupMode::Playlist && self.child_is_as_slide_video(next_idx);
         let backdrop_id = if as_slide {
             self.children[..next_idx].iter().rev()
@@ -1025,8 +1018,12 @@ impl GroupCue {
             self.presentation_retained_background_id = Some(backdrop_id);
         }
 
-        if let Err(e) = self.go_child(next_idx, ctx) {
+        if let Err(e) = self.go_child(next_idx, fade_ctx.as_ref().unwrap_or(ctx)) {
             log::warn!("Group sequential: child '{}' failed to start: {e}", self.children[next_idx].name());
+            if overlap.is_some() {
+                self.seq_current_id = after_id;
+                return Err(e);
+            }
             // Child rolled back to Standby — treat it as done and advance.
             if let Some(background_id) = self.presentation_retained_background_id.take() {
                 self.stop_child_by_id(ctx, background_id);
@@ -1037,7 +1034,9 @@ impl GroupCue {
 
         // Playlist is exclusive: starting this child stops any other still playing.
         if self.mode == GroupMode::Playlist {
-            if let Some(backdrop_id) = backdrop_id {
+            if let Some((outgoing_id, _)) = overlap {
+                self.stop_other_children_except(ctx, &[child_id, outgoing_id]);
+            } else if let Some(backdrop_id) = backdrop_id {
                 self.stop_other_children_except(ctx, &[child_id, backdrop_id]);
             } else {
                 self.stop_other_children(ctx, child_id);
@@ -1048,6 +1047,35 @@ impl GroupCue {
         }
 
         Ok(())
+    }
+
+    fn next_sequential_index(&self, after_id: Option<CueId>) -> Option<usize> {
+        let first_idx = match after_id {
+            Some(id) => self.children.iter().position(|child| child.id() == id)? + 1,
+            None => 0,
+        };
+        let next = (first_idx..self.children.len()).find(|&idx| !self.children[idx].is_disabled());
+        if next.is_none() && self.mode == GroupMode::Playlist && self.playlist_loop {
+            return self.children.iter().position(|child| !child.is_disabled());
+        }
+        next
+    }
+
+    fn try_playlist_crossfade(&mut self, ctx: &CueContext) {
+        if self.mode != GroupMode::Playlist || self.presentation_mode || self.number_mode
+            || self.seq_done || self.seq_post_wait_until.is_some()
+        {
+            return;
+        }
+        let overlap = (|| {
+            let source_id = self.seq_current_id?;
+            let source = self.children.iter().find(|child| child.id() == source_id)?;
+            let target = &self.children[self.next_sequential_index(Some(source_id))?];
+            Some((source_id, plan_visual_crossfade(source.as_ref(), target.as_ref(), ctx)?))
+        })();
+        if let Some((source_id, fade)) = overlap {
+            let _ = self.fire_next_sequential_with_overlap(ctx, Some(source_id), Some((source_id, fade)));
+        }
     }
 
     /// Auto-Continue advances from action start, allowing the current child to
@@ -1143,6 +1171,7 @@ impl GroupCue {
     /// Continue Mode), and honour AutoContinue post-waits.  Playlist's exclusivity
     /// and loop are handled inside `fire_next_sequential`.
     fn tick_sequential(&mut self, ctx: &CueContext) -> Result<()> {
+        self.try_playlist_crossfade(ctx);
         // Tick every running child so overlapping cues (a manual GO or Auto-Follow
         // fired the next child while a previous one is still playing) keep
         // progressing and finish on their own.  Reset any child that finishes
@@ -1936,6 +1965,32 @@ impl Cue for GroupCue {
             }
         };
         Some(self.pre_wait.saturating_add(inner).saturating_add(self.post_wait))
+    }
+
+    fn display_duration(&self) -> Option<Duration> {
+        if self.mode != GroupMode::Playlist
+            || self.playlist_loop
+            || self.presentation_mode
+            || self.number_mode
+            || self.number_master_autoplay
+            || self.visual_group_order.is_some()
+        {
+            return self.duration();
+        }
+
+        let mut total = Duration::ZERO;
+        let mut previous = None;
+        let mut incoming_overlap = Duration::ZERO;
+        for child in self.children.iter().filter(|child| !child.is_disabled()) {
+            let overlap = previous.map_or(Duration::ZERO, |source| {
+                // A child cannot start its outgoing fade while it is still fading in.
+                estimated_visual_crossfade(source, child.as_ref(), incoming_overlap)
+            });
+            total = total.checked_add(child_duration_with_waits(child.as_ref())?.saturating_sub(overlap))?;
+            previous = Some(child.as_ref());
+            incoming_overlap = overlap;
+        }
+        Some(self.pre_wait.saturating_add(total).saturating_add(self.post_wait))
     }
 
     fn automatic_completion_duration(&self) -> Option<Duration> {
@@ -2899,11 +2954,15 @@ mod tests {
         shown_paths: std::sync::Mutex<Vec<String>>,
         seeked: std::sync::Mutex<Vec<(VoiceId, u64)>>,
         visual_orders: std::sync::Mutex<Vec<(String, Option<u64>, Option<u64>)>>,
+        automatic_crossfades: std::sync::Mutex<Vec<crate::engine::output_engine::AutomaticVisualCrossfade>>,
     }
 
     impl OutputEngineApi for NullOutput {
         fn show_content(&self, req: ContentRequest<'_>) -> anyhow::Result<VoiceId> {
             let id = Uuid::new_v4();
+            if let Some(fade) = req.automatic_crossfade {
+                self.automatic_crossfades.lock().unwrap().push(fade);
+            }
             self.started.lock().unwrap().push(id);
             self.requested_durations.lock().unwrap().push(req.display_duration_ms);
             self.shown_paths.lock().unwrap().push(req.file_path.to_string_lossy().into_owned());
@@ -2913,6 +2972,12 @@ mod tests {
                 req.layer_child_order,
             ));
             Ok(id)
+        }
+        fn can_automatically_crossfade(
+            &self, _outgoing: VoiceId, route: crate::engine::output_engine::VisualCrossfadeRoute<'_>, _needs_slot: bool,
+        ) -> bool { route.output_id == Some("main") }
+        fn is_automatic_crossfade_outgoing(&self, voice: VoiceId) -> bool {
+            self.automatic_crossfades.lock().unwrap().iter().any(|fade| fade.outgoing == voice)
         }
         fn stop_content(&self, voice_id: VoiceId, _visual_fade_ms: u32, _audio_fade_ms: u32) {
             self.stopped.lock().unwrap().push(voice_id);
@@ -2934,6 +2999,51 @@ mod tests {
         fn start_preloaded(&self, _voice_id: VoiceId) -> bool { false }
         fn seek_voice_action_ms(&self, voice_id: VoiceId, position_ms: u64) {
             self.seeked.lock().unwrap().push((voice_id, position_ms));
+        }
+    }
+
+    #[test]
+    fn playlist_crossfade_starts_next_image_and_preserves_outgoing_layer() {
+        use crate::cue::image_cue::ImageCue;
+
+        let (ctx, output) = presentation_context_with_output();
+        for manual in [true, false] {
+            let mut first = ImageCue::new();
+            first.file_path = Some("first.png".into());
+            first.output_id = Some("main".into());
+            first.display_duration_ms = Some(5_000);
+            first.crossfade.out_ms = 2_000;
+            let first_id = first.id();
+            let mut next = ImageCue::new();
+            next.file_path = Some("second.png".into());
+            next.output_id = Some("main".into());
+            next.crossfade.in_ms = 1_000;
+            let next_id = next.id();
+            let mut playlist = GroupCue::new();
+            playlist.mode = GroupMode::Playlist;
+            playlist.children = vec![Box::new(first), Box::new(next)];
+            playlist.go(&ctx).unwrap();
+            assert_eq!(playlist.take_fired_cue_ids(), [first_id]);
+            let outgoing = playlist.children[0].playing_voice_id().unwrap();
+
+            playlist.children[0].seek(3_750, &ctx);
+            playlist.tick(&ctx).unwrap();
+            assert!(playlist.take_fired_cue_ids().is_empty(), "incoming In time controls the window");
+            playlist.children[0].seek(4_250, &ctx);
+            if manual {
+                playlist.go(&ctx).unwrap();
+                assert!(output.automatic_crossfades.lock().unwrap().is_empty());
+                assert!(output.stopped.lock().unwrap().contains(&outgoing));
+            } else {
+                playlist.tick(&ctx).unwrap();
+                let fade = output.automatic_crossfades.lock().unwrap()[0];
+                assert_eq!(fade.outgoing, outgoing);
+                assert!((700..=750).contains(&fade.duration_ms));
+                assert!(!output.stopped.lock().unwrap().contains(&outgoing));
+                assert_eq!(playlist.children[0].state(), CueState::Running);
+            }
+            assert_eq!(playlist.take_fired_cue_ids(), [next_id]);
+            assert_eq!(playlist.children[1].state(), CueState::Running);
         }
     }
 
@@ -4306,6 +4416,65 @@ mod tests {
         group.pre_wait = Duration::from_millis(50);
         group.post_wait = Duration::from_millis(75);
         assert_eq!(group.duration(), Some(Duration::from_millis(5425)));
+    }
+
+    #[test]
+    fn playlist_display_duration_accounts_for_eligible_crossfades() {
+        fn video() -> VideoCue {
+            let mut cue = VideoCue::new();
+            cue.file_path = Some("fixture.mp4".into());
+            cue.output_id = Some("main".into());
+            cue.set_runtime_duration(Duration::from_secs(9));
+            cue.crossfade.in_ms = 4_000;
+            cue.crossfade.out_ms = 4_000;
+            cue
+        }
+
+        let playlist = |first: VideoCue, second: VideoCue| {
+            let mut group = GroupCue::new();
+            group.mode = GroupMode::Playlist;
+            group.children = vec![Box::new(first), Box::new(second)];
+            group
+        };
+
+        let mut group = playlist(video(), video());
+        assert_eq!(group.display_duration(), Some(Duration::from_secs(14)));
+        assert_eq!(group.duration(), Some(Duration::from_secs(18)));
+        assert_eq!(group.automatic_completion_duration(), None);
+
+        group.set_number_master_autoplay(true);
+        assert_eq!(group.display_duration(), Some(Duration::from_secs(18)));
+
+        let mut first = video();
+        first.set_post_wait(Duration::from_secs(1));
+        let group = playlist(first, video());
+        assert_eq!(group.display_duration(), Some(Duration::from_secs(19)));
+
+        let mut second = video();
+        second.set_pre_wait(Duration::from_secs(2));
+        let group = playlist(video(), second);
+        assert_eq!(group.display_duration(), Some(Duration::from_secs(20)));
+
+        let mut second = video();
+        second.layer_style.layer = Some(2);
+        let group = playlist(video(), second);
+        assert_eq!(group.display_duration(), Some(Duration::from_secs(18)));
+
+        let mut second = video();
+        second.output_ids = vec!["main".into(), "aux".into()];
+        let group = playlist(video(), second);
+        assert_eq!(group.display_duration(), Some(Duration::from_secs(18)));
+
+        let mut first = video();
+        first.crossfade.out_ms = 0;
+        let group = playlist(first, video());
+        assert_eq!(group.display_duration(), Some(Duration::from_secs(18)));
+
+        let mut short = video();
+        short.set_runtime_duration(Duration::from_secs(5));
+        let mut group = playlist(video(), short);
+        group.children.push(Box::new(video()));
+        assert_eq!(group.display_duration(), Some(Duration::from_secs(18)));
     }
 
     #[test]

@@ -138,7 +138,12 @@ export function WaveformViewer({
   );
 }
 
-function useWaveformData(cue: AudioCueData | VideoCueData): WaveformData | null {
+type WaveformSource = Pick<AudioCueData, "id" | "file_path" | "media_source_revision"> & {
+  start_time_ms?: number | null;
+  end_time_ms?: number | null;
+};
+
+function useWaveformData(cue: WaveformSource): WaveformData | null {
   const [waveform, setWaveform] = useState<WaveformData | null>(null);
   const requestGeneration = useRef(0);
   useEffect(() => {
@@ -164,7 +169,7 @@ function useWaveformData(cue: AudioCueData | VideoCueData): WaveformData | null 
 /** Larger, read-only presentation for normalization. It uses the same 2000-bin
  * waveform cache as the Inspector preview and does not decode media itself. */
 export function NormalizationWaveform({ cue, previewGainDb, title }: {
-  cue: AudioCueData | VideoCueData;
+  cue: WaveformSource;
   previewGainDb: number | null;
   title: string;
 }) {

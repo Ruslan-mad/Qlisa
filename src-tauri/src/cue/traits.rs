@@ -10,10 +10,76 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde_json::Value;
 
+use crate::engine::output_engine::{AutomaticVisualCrossfade, VisualCrossfadeRoute};
+
 use super::{
     context::CueContext,
     types::{ContinueMode, CueColor, CueId, CueState, CueType, FadeAction, GroupMode, NumberStartStopMode},
 };
+
+/// Plan a real early GO while the current visual is inside its final fade window.
+pub(crate) fn plan_visual_crossfade(
+    source: &dyn Cue,
+    target: &dyn Cue,
+    context: &CueContext,
+) -> Option<AutomaticVisualCrossfade> {
+    if source.state() != CueState::Running
+        || !source.is_action_started()
+        || target.is_running()
+        || target.is_paused() && !target.is_preloaded_or_loading()
+        || context.visual_group_order().is_some()
+    {
+        return None;
+    }
+    let (duration, _, target_route) = visual_crossfade_timing(source, target, Duration::ZERO)?;
+    let remaining = source.visual_crossfade_remaining(context)?;
+    if remaining.is_zero() || remaining > duration {
+        return None;
+    }
+    let outgoing = source.playing_voice_id()?;
+    let duration_ms = remaining.as_millis() as u32;
+    let needs_slot = !target.is_preloaded_or_loading();
+    (duration_ms > 0 && context.output_engine.can_automatically_crossfade(outgoing, target_route, needs_slot))
+        .then_some(AutomaticVisualCrossfade { outgoing, duration_ms })
+}
+
+pub(crate) fn estimated_visual_crossfade(
+    source: &dyn Cue,
+    target: &dyn Cue,
+    incoming_overlap: Duration,
+) -> Duration {
+    visual_crossfade_timing(source, target, incoming_overlap)
+        .filter(|(_, source_route, target_route)| source_route.matches_authored_route(target_route))
+        .map_or(Duration::ZERO, |(duration, _, _)| duration)
+}
+
+fn visual_crossfade_timing<'a>(
+    source: &'a dyn Cue,
+    target: &'a dyn Cue,
+    incoming_overlap: Duration,
+) -> Option<(Duration, VisualCrossfadeRoute<'a>, VisualCrossfadeRoute<'a>)> {
+    if source.id() == target.id()
+        || source.is_disabled()
+        || target.is_disabled()
+        || !source.post_wait().is_zero()
+        || !target.pre_wait().is_zero()
+    {
+        return None;
+    }
+    let (source_fade, source_route) = source.visual_crossfade_settings()?;
+    let (target_fade, target_route) = target.visual_crossfade_settings()?;
+    let requested = match (source_fade.out_ms, target_fade.in_ms) {
+        (0, _) => return None,
+        (out, 0) => out,
+        (_, incoming) => incoming,
+    };
+    let mut duration = Duration::from_millis(u64::from(requested.min(60_000)))
+        .min(source.duration()?.saturating_sub(incoming_overlap));
+    if let Some(target_duration) = target.duration() {
+        duration = duration.min(target_duration);
+    }
+    Some((duration, source_route, target_route))
+}
 
 /// Resolve a media cue's playable file interval.  File coordinates are used
 /// by waveforms/filmstrips, while action coordinates begin at the trim start.
@@ -260,6 +326,7 @@ pub struct LiveAudioPatch {
 /// visual cue without replacing its cue or worker.
 #[derive(Debug, Clone, Default)]
 pub struct LiveVisualPatch {
+    pub image_effect: Option<crate::engine::output_engine::ImageEffect>,
     pub geometry: Option<crate::engine::output_engine::VideoGeometry>,
     pub geometry_by_output: Option<std::collections::HashMap<String, crate::engine::output_engine::VideoGeometry>>,
     pub layer_style: Option<crate::engine::output_engine::LayerStyle>,
@@ -526,6 +593,11 @@ pub trait Cue: Send {
     /// Returns `None` for open-ended cues (e.g., looping audio).
     fn duration(&self) -> Option<Duration>;
 
+    /// Estimated duration for progress reporting. Playback owns completion.
+    fn display_duration(&self) -> Option<Duration> {
+        self.duration()
+    }
+
     /// Duration used only to auto-complete a cue. Most cues complete at their
     /// configured duration; persistent timers can opt out while preserving it
     /// for UI and group layout.
@@ -757,6 +829,18 @@ pub trait Cue: Send {
     /// match in `show/transport.rs`.
     fn is_visual(&self) -> bool {
         false
+    }
+
+    /// Settings for a normal video or image that can overlap another visual cue.
+    fn visual_crossfade_settings(&self) -> Option<(
+        crate::engine::output_engine::VisualCrossfade,
+        crate::engine::output_engine::VisualCrossfadeRoute<'_>,
+    )> {
+        None
+    }
+
+    fn visual_crossfade_remaining(&self, _context: &CueContext) -> Option<Duration> {
+        Some(self.duration()?.saturating_sub(self.action_elapsed()))
     }
 
     /// Fade Cue only: returns the fade parameters so the transport can resolve

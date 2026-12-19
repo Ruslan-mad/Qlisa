@@ -355,7 +355,7 @@ fn collect_time_snapshots(
                 cue_id: cue.id(),
                 elapsed_ms: cue.elapsed().as_millis() as u64,
                 action_elapsed_ms: action_elapsed,
-                remaining_ms: cue.duration().map(|d| (d.as_millis() as u64).saturating_sub(action_elapsed)),
+                remaining_ms: cue.display_duration().map(|d| (d.as_millis() as u64).saturating_sub(action_elapsed)),
                 media_position_ms,
                 wait_phase,
                 wait_elapsed_ms,
@@ -451,12 +451,17 @@ fn append_wait_clear_snapshots(
 fn reap_voice_completed_children(
     cues: &mut [Box<dyn crate::cue::traits::Cue>],
     completed: &[CueId],
+    crossfade_completed: &[CueId],
     audio_engine: &AudioEngine,
     output_engine: &OutputEngine,
 ) {
     for cue in cues.iter_mut() {
         if let Some(children) = cue.child_cues_mut() {
             for child in children.iter_mut() {
+                if child.playing_voice_id().is_some_and(|voice| crossfade_completed.contains(&voice)) {
+                    let _ = child.reset();
+                    continue;
+                }
                 let voice_done = child.state() == CueState::Running
                     && child
                         .playing_voice_id()
@@ -469,7 +474,7 @@ fn reap_voice_completed_children(
                     let _ = child.complete_naturally();
                 }
             }
-            reap_voice_completed_children(children, completed, audio_engine, output_engine);
+            reap_voice_completed_children(children, completed, crossfade_completed, audio_engine, output_engine);
         }
     }
 }
@@ -1171,6 +1176,24 @@ fn tick(
             .map(cue_list_cue_states)
             .unwrap_or_default();
 
+        // Start visual Auto-Follow successors before a timed image can cut
+        // its outgoing layer at the end of this tick.
+        if let Some(index) = ws.cue_lists.iter().position(|cl| cl.id == list_id) {
+            let sources: Vec<_> = ws.cue_lists[index].cues.iter()
+                .filter(|cue| cue.is_running()
+                    && cue.continue_mode() == ContinueMode::AutoFollow
+                    && ws.cue_lists[index].continuation_plan(cue.id()).is_some())
+                .map(|cue| cue.id())
+                .collect();
+            let mut transport = Transport::new(tick_ctx.clone());
+            for source in sources {
+                if let Ok(result) = transport.continue_visual_crossfade(&mut ws.cue_lists, index, source) {
+                    all_go_fired.extend(result.fired);
+                    all_go_triggered.extend(result.triggered);
+                }
+            }
+        }
+
         // 5. Tick all Running cues.
         let mut tick_fired_ids = Vec::new();
         if let Some(cl) = ws.cue_list_by_id_mut(list_id) {
@@ -1273,6 +1296,7 @@ fn tick(
             reap_voice_completed_children(
                 &mut cl.cues,
                 &completed_voice_ids,
+                &crossfade_completed_voice_ids,
                 audio_engine,
                 output_engine,
             );

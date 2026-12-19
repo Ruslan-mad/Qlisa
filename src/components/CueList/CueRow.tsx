@@ -2,6 +2,7 @@
 
 import { memo, useState } from "react";
 import { PlayheadIndicator } from "./PlayheadIndicator";
+import { CueSelectionOutline } from "./CueSelectionOutline";
 import { RunningLed } from "../common/RunningLed";
 import type { ColumnDef } from "./columns";
 import type { ContinueMode, CueColorStyle, CueSummary, OutputControlStatus } from "../../lib/types";
@@ -217,6 +218,7 @@ function CueRowImpl({
   const timing = useTimingStore((s) => s.timings[cue.id]);
   const played = useWorkspaceStore((s) => s.playedCueIds.has(cue.id));
   const isStage = useWorkspaceStore((s) => s.displayPrefs.theme === "stage");
+  const selectionHighlight = useWorkspaceStore((s) => s.displayPrefs.cue_selection_highlight);
   const outputAssignments = cueOutputAssignments(cue, outputStatuses, defaultOutputId);
 
   const [editingCell, setEditingCell] = useState<"pre_wait_ms" | "post_wait_ms" | "duration_ms" | "notes" | null>(null);
@@ -333,30 +335,20 @@ function CueRowImpl({
 
   let bg = isStage && opaqueStageTint ? opaqueStageTint : fullRowTint ?? "transparent";
   if (isDragOver)      bg = "var(--wc-bg-drag-over)";
-  else if (isStage && isSelected) bg = "var(--wc-bg-selected)";
   else if (isStage && isGroup && fullRowTint) bg = opaqueStageTint ?? fullRowTint;
   else if (isStage && isRunning && fullRowTint) bg = opaqueStageTint ?? fullRowTint;
   else if (isRunning)  bg = "var(--wc-bg-running)";
   else if (isPaused)   bg = "var(--wc-bg-paused)";
-  else if (isSelected) bg = "var(--wc-accent-dim)";
 
   // Solid background for sticky-right cells (must be opaque to cover scrolled content).
   const stickyBg = isStage && isDragSource ? "transparent"
     : isStage && isDragOver ? "var(--wc-bg-drag-over)"
-    : isStage && isSelected ? "var(--wc-bg-selected)"
     : isStage && fullRowTint && (isGroup || !isPaused) ? opaqueStageTint ?? "var(--wc-bg-app)"
     : isRunning  ? "var(--wc-bg-running)"
     : isPaused ? "var(--wc-bg-paused)"
-    : isSelected ? "var(--wc-accent-dim)"
     : cue.cue_type === "number" ? fullRowTint ?? "var(--wc-bg-surface)"
     : isGroup  ? "var(--wc-bg-group)"
     : "var(--wc-bg-app)";
-
-  // The playhead/running state and the operator's selection are deliberately
-  // rendered independently.  The left inset marks the active playhead while
-  // the full inset outline marks every selected row (including a multi-select).
-  const stateShadow = isAtPlayhead ? `inset 3px 0 0 ${isStage ? "#60a5fa" : "var(--wc-text-bright)"}` : null;
-  const selectionShadow = isSelected ? "inset 0 0 0 1px var(--wc-accent)" : null;
 
   const rowStyle: React.CSSProperties = {
     ...gridStyle,
@@ -367,16 +359,16 @@ function CueRowImpl({
     cursor: isDragSource ? "none" : "pointer",
     userSelect: "none",
     background: isDragSource ? "transparent"
-      : cue.cue_type === "number" && !isDragOver && !isRunning && !isPaused && !isSelected
+      : cue.cue_type === "number" && !isDragOver && !isRunning && !isPaused
         ? (isStage && opaqueStageTint ? opaqueStageTint : fullRowTint ?? "var(--wc-bg-surface)")
-      : isGroup && !isSelected ? (bg === "transparent" ? "var(--wc-bg-group)" : bg) : bg,
+      : isGroup && bg === "transparent" ? "var(--wc-bg-group)" : bg,
     borderBottom: isDragSource ? "1px dashed var(--wc-border)"
       : isDragOver ? "1px solid var(--wc-accent)" : "1px solid var(--wc-border)",
     boxShadow: isGroupDropTarget
       ? "inset 0 0 0 2px #22d3ee"
       : isDragOver
       ? "inset 0 0 0 1px var(--wc-accent)"
-      : [stateShadow, selectionShadow].filter(Boolean).join(", ") || "none",
+      : "none",
     fontSize: 13,
     color: isDisabled ? "var(--wc-text-faint)" : "var(--wc-text)",
     minHeight: rowHeight,
@@ -917,6 +909,7 @@ function CueRowImpl({
           {renderCell(col.id)}
         </div>
       ))}
+      {isSelected && !isDragOver && !isGroupDropTarget && <CueSelectionOutline settings={selectionHighlight} followHorizontalScroll />}
     </div>
   );
 }

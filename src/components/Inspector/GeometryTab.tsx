@@ -14,6 +14,8 @@ import { sliderPositionToValue, sliderValueToPosition } from "./sliderScaleModel
 import { advanceGeometryCenterDetent, geometryEffectivePointerX, geometrySliderPositionFromPointer, geometryValueAtDetentPosition, idleGeometryCenterDetent, releaseGeometryCenterDetent, type GeometryCenterDetentState } from "./geometrySnapModel";
 import { cancelGeometryAxisGesture, consumeExpectedGeometryEcho, cropDisplayToGeometry, cropGeometryToDisplay, formatGeometryPanPercent, geometryLinkTransition, geometryOverridesForCue, geometrySnapshotsMatch, mergeGeometryOutputOverride, nextGeometryAxisKeyboardValue, nextGeometryAxisWheelValue, nextGeometryRotationWheelValue, nextGeometryScaleWheelValue, outputAspectRatio, quantizeGeometryPan, type CueGeometryOverridesSnapshot, type GeometryPanMode } from "./geometryOutputModel";
 import { GeometryLiveQueue, type LiveGeometryPatch } from "./geometryLiveQueue";
+import { ImageEffectEditor } from "./ImageEffectEditor";
+import { useImageEffectEditor } from "./useImageEffectEditor";
 
 const FIT_MODES: { value: FitMode; label: string; hint: string }[] = [
   { value: "fit", label: "Fit", hint: "keep aspect, letterbox" },
@@ -325,6 +327,13 @@ export function GeometryTab({
   overlayMargin?: number;
 }) {
   const { locale } = useLocale();
+  const imageCue = cue.cue_type === "image" ? cue as ImageCueData : null;
+  const supportsImageEffect = imageCue != null && !/\.(?:gif|apng)$/i.test(imageCue.file_path ?? "");
+  const imageEffect = useImageEffectEditor(
+    supportsImageEffect ? imageCue.image_effect : undefined,
+    (image_effect) => onSave({ image_effect } as Partial<ImageCueData>),
+  );
+  const imageEffectEditor = supportsImageEffect ? <ImageEffectEditor editor={imageEffect} /> : null;
   const geometry: VideoGeometry = cue.geometry ?? DEFAULT_GEOMETRY;
   const persistedOverrides = cue.geometry_by_output ?? {};
   const [localOverrides, setLocalOverrides] = useState<CueGeometryOverridesSnapshot>({ cueId: cue.id, values: persistedOverrides });
@@ -507,6 +516,7 @@ export function GeometryTab({
           key={cue.id}
           gestureHandleRef={padGestureHandleRef}
           geometry={activeGeometry}
+          imageEffect={supportsImageEffect ? imageEffect : undefined}
           mode={panMode}
           sourceAspect={sourceAspect}
           outputAspect={aspect.ratio}
@@ -527,6 +537,7 @@ export function GeometryTab({
           onPreview={previewGeometry}
           onCommit={commitGeometry}
         />
+        {imageEffectEditor}
         <GeometryControlGrid
           key={gestureTarget + (linked ? ":linked" : ":output")}
           geometry={activeGeometry}
@@ -581,7 +592,8 @@ export function GeometryTab({
       onReset={() => patchActiveGeometry({ ...DEFAULT_GEOMETRY })}
     />
     <Section title={localeLabel("output", locale)}>
-      <GeometryPad key={cue.id} gestureHandleRef={padGestureHandleRef} geometry={currentBase} mode={panMode} sourceAspect={sourceAspect} outputAspect={defaultAspect.ratio} estimatedAspect={defaultAspect.estimated || (!overlay && (!actualSourceWidth || !actualSourceHeight))} contentLabel={contentLabel} contextKey={`${cue.id}:base`} syncRevision={syncRevision} mediaPath={mediaPath} mediaSourceRevision={cue.media_source_revision} seekInto={cue.cue_type === "video"} textFont={overlay ? overlayFont : undefined} textFontSize={overlay ? overlayFontSize : undefined} textColor={overlay ? overlayTextColor : undefined} isOverlay={overlay} hideRotation={overlay} disabled={panMode === "mpv" && currentBase.fit_mode === "stretch"} anchor={isTextCue(cue) ? textPositionAnchor(cue.position, overlayMargin, defaultAspect.ratio) : undefined} onPreview={previewGeometry} onCommit={commitGeometry} />
+      <GeometryPad key={cue.id} gestureHandleRef={padGestureHandleRef} geometry={currentBase} imageEffect={supportsImageEffect ? imageEffect : undefined} mode={panMode} sourceAspect={sourceAspect} outputAspect={defaultAspect.ratio} estimatedAspect={defaultAspect.estimated || (!overlay && (!actualSourceWidth || !actualSourceHeight))} contentLabel={contentLabel} contextKey={`${cue.id}:base`} syncRevision={syncRevision} mediaPath={mediaPath} mediaSourceRevision={cue.media_source_revision} seekInto={cue.cue_type === "video"} textFont={overlay ? overlayFont : undefined} textFontSize={overlay ? overlayFontSize : undefined} textColor={overlay ? overlayTextColor : undefined} isOverlay={overlay} hideRotation={overlay} disabled={panMode === "mpv" && currentBase.fit_mode === "stretch"} anchor={isTextCue(cue) ? textPositionAnchor(cue.position, overlayMargin, defaultAspect.ratio) : undefined} onPreview={previewGeometry} onCommit={commitGeometry} />
+      {imageEffectEditor}
       <GeometryControlGrid key={`${cue.id}:base`} geometry={currentBase} contextKey={`${cue.id}:base`} disabled={panMode === "mpv" && currentBase.fit_mode === "stretch"} overlay={overlay} panMode={panMode} gestureHandleRef={controlsGestureHandleRef} onPreview={previewGeometry} onCommit={commitGeometry} />
     </Section>
     {!overlay && <Section title={locale === "ru" ? "Кадрирование" : "Crop"}>

@@ -27,3 +27,14 @@ describe("built-in general preferences", () => {
     expect(DEFAULT_DISPLAY_PREFS.theme).toBe("stage");
   });
 });
+
+describe("built-in display preferences", () => {
+  it("uses a one-pixel white selection outline with amber end caps off", () => {
+    expect(DEFAULT_DISPLAY_PREFS.cue_selection_highlight).toEqual({
+      border_color: "#ffffff",
+      border_width_px: 1,
+      ends_enabled: false,
+      ends_color: "#ffbd47",
+    });
+  });
+});

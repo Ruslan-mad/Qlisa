@@ -13,7 +13,6 @@ import { OutputFtbControls } from "./OutputFtbControls";
 import { animateButtonPress } from "../common/buttonPressAnimation";
 import { useLocale } from "../../i18n";
 import { transportErrorFromEvent } from "./transportErrorModel";
-import { MediaConversionStatus } from "./MediaConversionStatus";
 import { flattenCatalogActiveCues, getSelectedPauseTargets } from "../ActiveCues/activeCueModel";
 import { toggleSelectedPauseTargets } from "../ActiveCues/selectedPauseToggle";
 import { stopSelectedCueSet } from "../CueList/cueListKeyboard";
@@ -362,7 +361,6 @@ export function TransportBar({ onRefresh, panelVisibility, onTogglePanel, output
 
       <div className="stage-transport-right">
       <div className="stage-transport-secondary" style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: "0 0 auto" }}>
-        <MediaConversionStatus />
         <TcStatusIndicator />
 
         {/* OSC activity indicator — click to open/close monitor */}

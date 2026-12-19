@@ -496,8 +496,10 @@ impl CameraCue {
         let voice_id = context.output_engine.show_content_multi_with_geometry(
             ContentRequest {
                 crossfade: None,
+                automatic_crossfade: None,
                 file_path: &url,
                 is_image: false,
+                image_effect: None,
                 playback_rate: 1.0,
                 fade_in_ms,
                 loop_count: 0,

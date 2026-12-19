@@ -11,7 +11,7 @@ const profile: NormalizationProfile = {
 describe("normalizationModel", () => {
   it("keeps the draft when a same-cue profile is cleared, and resets only for a new cue", () => {
     expect(normalizationOptionsAfterChange(null, false)).toBeNull();
-    expect(normalizationOptionsAfterChange(null, true)).toEqual({ mode: "peak", target_db: -1, peak_limit_db: -1 });
+    expect(normalizationOptionsAfterChange(null, true)).toEqual({ mode: "peak", target_db: 20 * Math.log10(0.99), peak_limit_db: -1 });
     expect(normalizationOptionsAfterChange(profile, false)).toEqual({ mode: "lufs", target_db: -18, peak_limit_db: -1 });
     // The effect skips all option/draft setters when the result is null.
     expect(normalizationOptionsAfterChange(null, false)).toBeNull();

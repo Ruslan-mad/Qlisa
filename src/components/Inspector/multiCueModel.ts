@@ -84,7 +84,7 @@ export function isCurrentApplyRequest(
   requestGeneration: number,
   currentGeneration: number,
   requestSelectionKey: string,
-  currentSelectionKey: string,
+  currentSelectionKey: string | null,
 ): boolean {
   return requestGeneration === currentGeneration && requestSelectionKey === currentSelectionKey;
 }

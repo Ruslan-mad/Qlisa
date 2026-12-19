@@ -8,7 +8,7 @@
 // sync via an onScroll handler. This way the header always aligns with the
 // rows regardless of window width.
 
-import { useEffect, useRef, useState, useMemo, useCallback, Fragment } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback, Fragment } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
@@ -26,7 +26,7 @@ import {
   type ColumnDef,
   type ColumnId,
 } from "./columns";
-import type { ContinueMode, CueSummary, CueType, MediaConversionJob, NumberCueData } from "../../lib/types";
+import type { ContinueMode, CueSummary, CueType, NumberCueData } from "../../lib/types";
 import { useLocale } from "../../i18n";
 import { getOutputControlStatuses, listOutputDestinations } from "../../lib/commands";
 import type { OutputControlStatus } from "../../lib/types";
@@ -39,8 +39,7 @@ import { canAddCuesToNumber, numberTargets, orderCueIdsByList, rootInsertionInde
 import { numberChildTimelineStartMs } from "../Editor/numberTimelineModel";
 import { consumeCueListStopShortcut, isCueListShortcutBlocked, moveCueSelectionByArrow, queueCueListPlayheadUpdate, stopSelectedCueSet } from "./cueListKeyboard";
 import { CueTypeIcon } from "../common/CueTypeIcon";
-import { MediaConverterDialog } from "../MediaConversion/MediaConverterDialog";
-import { useMediaConversionStore } from "../../stores/mediaConversionStore";
+import { requestMediaConversionDialog } from "../MediaConversion/mediaConversionModel";
 import {
   addCue,
   addTargetedCue,
@@ -553,6 +552,18 @@ export function CueListView({ onCueDoubleClick, onOpenInspector, onRefresh, onIm
   const headerScrollRef = useRef<HTMLDivElement>(null);
   const rowsScrollRef   = useRef<HTMLDivElement>(null);
 
+  useLayoutEffect(() => {
+    const rows = rowsScrollRef.current;
+    if (!rows) return;
+
+    // Measure the visible width, excluding any vertical scrollbar.
+    const setOutlineWidth = (width: number) => rows.style.setProperty("--cue-list-scrollport-width", `${width}px`);
+    setOutlineWidth(rows.clientWidth);
+    const observer = new ResizeObserver(([entry]) => setOutlineWidth(entry.contentRect.width));
+    observer.observe(rows);
+    return () => observer.disconnect();
+  }, []);
+
   // ---------- Resize drag state ----------
   const resizingRef = useRef<{ id: ColumnId; startX: number; startW: number } | null>(null);
 
@@ -970,18 +981,6 @@ export function CueListView({ onCueDoubleClick, onOpenInspector, onRefresh, onIm
     y: number;
     targetIds: string[];
   } | null>(null);
-  const conversionJobs = useMediaConversionStore((state) => state.jobs);
-  const [mediaDialog, setMediaDialog] = useState<{ cueIds: string[]; infoOnly: boolean } | null>(null);
-  const [mediaDialogJob, setMediaDialogJob] = useState<MediaConversionJob | null>(null);
-  useEffect(() => {
-    const open = (event: Event) => {
-      const job = (event as CustomEvent<MediaConversionJob>).detail;
-      if (job?.cue_id) { setMediaDialog({ cueIds: [job.cue_id], infoOnly: false }); setMediaDialogJob(job); }
-    };
-    window.addEventListener("media-conversion-open", open);
-    return () => window.removeEventListener("media-conversion-open", open);
-  }, []);
-
   const cuesRef = useRef(cues);
   useEffect(() => { cuesRef.current = cues; }, [cues]);
 
@@ -1459,24 +1458,6 @@ export function CueListView({ onCueDoubleClick, onOpenInspector, onRefresh, onIm
     localStorage.setItem("inkue.renumberHintSeen", "1");
     setShowRenumberHint(true);
   };
-
-  const mediaDialogCues = mediaDialog
-    ? mediaDialog.cueIds.map((id) => flatItems.find((item) => item.cue.id === id)?.cue ?? null).filter((item): item is CueSummary => !!item && !!item.file_path && (item.cue_type === "audio" || item.cue_type === "video" || item.cue_type === "image"))
-    : [];
-  const mediaDialogCue = mediaDialogCues[0] ?? null;
-  // A completed conversion that was never applied is not an active dialog
-  // session. Do not preload it for a new context-menu conversion, or the
-  // dialog would hide the Start button and make re-conversion impossible.
-  const mediaDialogInitialJobs = mediaDialog && !mediaDialog.infoOnly && !mediaDialogJob
-    ? mediaDialog.cueIds.map((id) => {
-        const matches = conversionJobs.filter((item) => item.cue_id === id);
-        return matches[matches.length - 1];
-      }).filter((item): item is MediaConversionJob => !!item)
-    : [];
-  const hasCompleteDialogJobSet = mediaDialogCues.length === mediaDialog?.cueIds.length
-    && mediaDialogInitialJobs.length === mediaDialogCues.length
-    && mediaDialogInitialJobs.every((item) => item.status === "queued" || item.status === "running" || item.applied_to_cue);
-  const mediaDialogIsBatch = mediaDialogCues.length > 1;
 
   return (
     <div
@@ -1982,8 +1963,7 @@ export function CueListView({ onCueDoubleClick, onOpenInspector, onRefresh, onIm
                       onClick={() => {
                         closeCtx();
                         if (conversionTargets.length) {
-                          setMediaDialog({ cueIds: conversionTargets.map((item) => item.id), infoOnly: false });
-                          setMediaDialogJob(null);
+                          requestMediaConversionDialog({ cueIds: conversionTargets.map((item) => item.id), infoOnly: false });
                         }
                       }}
                     />
@@ -1992,7 +1972,7 @@ export function CueListView({ onCueDoubleClick, onOpenInspector, onRefresh, onIm
                       onClick={() => {
                         const id = contextMenu.cueId;
                         closeCtx();
-                        if (id) setMediaDialog({ cueIds: [id], infoOnly: true });
+                        if (id) requestMediaConversionDialog({ cueIds: [id], infoOnly: true });
                       }}
                     />
                   </>
@@ -2004,17 +1984,6 @@ export function CueListView({ onCueDoubleClick, onOpenInspector, onRefresh, onIm
         </>
       )}
 
-      {mediaDialogCue && (
-        <MediaConverterDialog
-          cue={mediaDialogCue}
-          cues={mediaDialogCues}
-          infoOnly={mediaDialog?.infoOnly ?? false}
-          initialJob={mediaDialogJob ?? (!mediaDialogIsBatch ? mediaDialogInitialJobs[0] ?? null : null)}
-          initialJobs={hasCompleteDialogJobSet ? mediaDialogInitialJobs : []}
-          onClose={() => { setMediaDialog(null); setMediaDialogJob(null); }}
-          onRefresh={() => void onRefresh()}
-        />
-      )}
     </div>
   );
 }

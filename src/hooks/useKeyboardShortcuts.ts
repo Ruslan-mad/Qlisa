@@ -13,6 +13,11 @@ import { createPresentationPageKeyHandler, latestActivePresentation } from "../c
 const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform);
 const cmdOrCtrl = (e: KeyboardEvent) => isMac ? e.metaKey : e.ctrlKey;
 
+function hasHistoryKeyboardFocus(event: KeyboardEvent): boolean {
+  return Boolean(document.querySelector("dialog[open][data-history-keys]")
+    || (event.target instanceof Element && event.target.closest("[data-history-keys]")));
+}
+
 type KeyboardTarget = {
   tagName?: string;
   type?: string;
@@ -189,6 +194,7 @@ export function useKeyboardShortcuts(
 
   useEffect(() => {
     const handler = async (e: KeyboardEvent) => {
+      if (hasHistoryKeyboardFocus(e)) return;
       // Ctrl+F toggles the in-app search bar and overrides the WebView's native
       // find bar. Handled before the input guard so it works even while a text
       // field (including the search box itself) is focused.
@@ -438,6 +444,7 @@ export function useKeyboardShortcuts(
       },
     });
     const handler = (event: KeyboardEvent) => {
+      if (hasHistoryKeyboardFocus(event)) return;
       // When the bound clicker uses PgUp/PgDn, its native Raw Input event has
       // already stepped the current Presentation. Keep the ordinary DOM key
       // intact, but skip this app-level fallback to avoid a second step.

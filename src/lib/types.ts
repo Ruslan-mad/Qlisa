@@ -704,6 +704,53 @@ export interface ImageCueData extends CueSummary {
   layer_style: LayerStyle;
   output_id?: string | null;
   output_ids?: string[];
+  image_effect?: ImageEffectData;
+}
+
+export type ImageEffectKind =
+  | "none" | "zoom_in" | "zoom_out" | "breathe" | "pan" | "orbit" | "custom"
+  | "wave" | "sway" | "drift" | "rotate" | "spiral" | "pulse" | "ripple" | "flag"
+  | "elastic" | "swirl" | "lens" | "kaleidoscope" | "light_breathe" | "glint"
+  | "hue" | "gradient" | "vignette" | "spotlight" | "flicker"
+  | "route" | "rays" | "color_blend" | "old_film" | "mirror_tunnel" | "glow" | "focus_breathe";
+
+export type ImageEffectGlintShape = "strip" | "oval" | "circle" | "star";
+
+export interface ImageEffectParams {
+  kind: ImageEffectKind;
+  duration_ms: number;
+  repeat: boolean;
+  smooth: boolean;
+  strength: number;
+  angle_deg: number;
+  direction_deg: number;
+  center_x: number;
+  center_y: number;
+  from_x: number;
+  from_y: number;
+  from_scale: number;
+  to_x: number;
+  to_y: number;
+  to_scale: number;
+  c_x: number;
+  c_y: number;
+  c_scale: number;
+  d_x: number;
+  d_y: number;
+  d_scale: number;
+  color_from: string;
+  color_to: string;
+  glint_shape: ImageEffectGlintShape;
+  glint_size: number;
+  glint_blur: number;
+  glint_angle_deg: number;
+  random_motion: boolean;
+  random_seed: number;
+}
+
+/** Saved slots may omit fields that the native defaults supply. */
+export interface ImageEffectData extends Partial<ImageEffectParams> {
+  additional?: Partial<ImageEffectParams>[];
 }
 
 // ---------------------------------------------------------------------------
@@ -1504,6 +1551,13 @@ export interface StatusRuntimeSnapshot {
   projectDisk?: { path: string | null; totalBytes: number | null; freeBytes: number | null; source: string | null } | null;
 }
 
+export interface CueSelectionHighlight {
+  border_color: string;
+  border_width_px: number;
+  ends_enabled: boolean;
+  ends_color: string;
+}
+
 export interface DisplayPreferences {
   /** Monitor index for the unified output surface. null = floating window. */
   output_screen: number | null;
@@ -1527,6 +1581,7 @@ export interface DisplayPreferences {
   theme: "dark" | "navy" | "stage" | "light" | "system";
   /** How a cue's colour tag is rendered in the Cue List. */
   cue_color_style: CueColorStyle;
+  cue_selection_highlight?: CueSelectionHighlight;
   /** Global projector-alignment transform, composed on top of per-cue geometry. */
   output_transform?: OutputTransform;
   /** Named destinations; omitted by legacy workspaces and normalised to Main. */
@@ -1819,9 +1874,10 @@ export interface TestPattern {
   path?: string;
 }
 
-export const DEFAULT_DISPLAY_PREFS: Pick<DisplayPreferences, "theme" | "cue_color_style"> = {
+export const DEFAULT_DISPLAY_PREFS: Required<Pick<DisplayPreferences, "theme" | "cue_color_style" | "cue_selection_highlight">> = {
   theme: "stage",
   cue_color_style: "full_row",
+  cue_selection_highlight: { border_color: "#ffffff", border_width_px: 1, ends_enabled: false, ends_color: "#ffbd47" },
 };
 
 export interface AppPreferences {

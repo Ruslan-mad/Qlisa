@@ -206,7 +206,6 @@ pub fn relink_media(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<RelinkResult, String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let id: CueId = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let folder = Path::new(&new_path).parent().map(|p| p.to_path_buf());
 
@@ -215,6 +214,7 @@ pub fn relink_media(
     {
         let registry = state.registry.lock().map_err(|e| e.to_string())?;
         let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        super::undo_cmds::push_current_snapshot(&state, &ws)?;
         workspace_dir = ws
             .file_path
             .as_ref()

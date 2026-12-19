@@ -13,6 +13,7 @@ mod blend;
 mod browser_surface;
 mod color_correction;
 mod fade;
+mod image_effect;
 /// macOS-only: AppKit NSWindow creation + control for the GL output path.
 #[cfg(target_os = "macos")]
 mod macos_window;
@@ -26,13 +27,14 @@ mod warp;
 
 pub use blend::BlendMode;
 pub use color_correction::ColorCorrection;
+pub use image_effect::{GlintShape, ImageEffect, ImageEffectColor, ImageEffectKind, ImageEffectParams};
 pub use browser_surface::{validate_browser_url, BrowserSurfaceManager, BrowserSurfaceState};
 use render::RenderRuntime;
 use runtime::OutputPipelineConfig;
 pub(crate) use runtime::OutputRegistry;
 use types::{compose_display_props, FadeAnimState, MpvCtx, OutputVoice, PendingVideoStart};
 pub use types::{
-    ContentRequest, FitMode, LayerOrder, LayerOrderKey, LayerStyle, OutputStatus, OutputSurface, OutputTransform, ScreenInfo,
+    AutomaticVisualCrossfade, VisualCrossfadeRoute, ContentRequest, FitMode, LayerOrder, LayerOrderKey, LayerStyle, OutputStatus, OutputSurface, OutputTransform, ScreenInfo,
     SurfaceId, TestPattern, VideoGeometry, VisualCrossfade, VoiceId,
 };
 
@@ -1033,6 +1035,8 @@ struct PendingCrossfade {
     cover_is_opaque: bool,
     waiting_until: Instant,
     finish_at: Option<Instant>,
+    automatic: bool,
+    paused_at: Option<Instant>,
 }
 
 impl OutputEngine {
@@ -2363,7 +2367,9 @@ impl OutputEngine {
         fade::set_overlay_alpha(&output.pipeline, 0);
 
         let lib = Arc::clone(&output.mpv.lib);
-        let slot = match slot::acquire_slot(&output.slot_registry, &lib, &self.audio_engine) {
+        let slot = match slot::acquire_slot_for_load(
+            &output.slot_registry, &lib, &self.audio_engine, req.automatic_crossfade.is_none(),
+        ) {
             Ok(slot) => slot,
             Err(e) => {
                 self.release_voice_bookkeeping(voice_id, true);
@@ -2377,6 +2383,9 @@ impl OutputEngine {
                 audio_voice_id: req.audio_voice_id,
                 url: crate::engine::mpv_sys::path_to_mpv_url(req.file_path),
                 is_image: req.is_image,
+                image_effect: req.image_effect.filter(|_| output.render_runtime.image_effect_supported() && req.is_image && !req.file_path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ["gif", "apng"].iter().any(|animated| ext.eq_ignore_ascii_case(animated)))),
                 playback_rate: req.playback_rate,
                 fade_in_ms: req.fade_in_ms,
                 crossfade_out_ms: req.crossfade.map(|fade| fade.out_ms),
@@ -2431,7 +2440,17 @@ impl OutputEngine {
         } else {
             ids.iter().map(|id| (*id).to_owned()).collect()
         };
-        let outgoing = self.crossfade_outgoing(&req, &actual_outputs);
+        let automatic = req.automatic_crossfade;
+        let outgoing = match automatic {
+            Some(fade) => (req.layer_group_order.is_none() && !req.preload
+                && self.automatic_crossfade_matches(fade.outgoing, &actual_outputs, req.layer_style))
+                .then_some((fade.outgoing, fade.duration_ms)),
+            None => self.crossfade_outgoing(&req, &actual_outputs),
+        };
+        let duration_in_ms = automatic.map_or_else(
+            || req.crossfade.unwrap_or_default().in_ms,
+            |fade| fade.duration_ms,
+        );
         let defer_crossfade = outgoing.is_some();
         let cover_is_opaque = req.layer_style.black_bars
             && req.layer_style.opacity >= 1.0
@@ -2443,12 +2462,11 @@ impl OutputEngine {
             let resolved_geometry = requested_output
                 .map(|(id, _)| *geometry_for_output(&id, &req.geometry, geometry_by_output))
                 .unwrap_or(req.geometry);
-            let duration_in_ms = req.crossfade.unwrap_or_default().in_ms;
             let primary = self.show_content_single(
                 ContentRequest { geometry: resolved_geometry, ..req },
                 defer_crossfade,
             )?;
-            self.queue_crossfade(primary, outgoing, duration_in_ms, cover_is_opaque);
+            self.queue_crossfade(primary, outgoing, duration_in_ms, cover_is_opaque, automatic.is_some());
             return Ok(primary);
         }
         let layer_order = self.resolve_layer_order(req.layer_group_order, req.layer_child_order);
@@ -2461,8 +2479,10 @@ impl OutputEngine {
             };
             let voice = match self.show_content_single(ContentRequest {
                 crossfade: req.crossfade,
+                automatic_crossfade: req.automatic_crossfade,
                 file_path: req.file_path,
                 is_image: req.is_image,
+                image_effect: req.image_effect.clone(),
                 playback_rate: req.playback_rate,
                 fade_in_ms: req.fade_in_ms,
                 loop_count: req.loop_count,
@@ -2505,10 +2525,117 @@ impl OutputEngine {
         self.queue_crossfade(
             primary,
             outgoing,
-            req.crossfade.unwrap_or_default().in_ms,
+            duration_in_ms,
             cover_is_opaque,
+            automatic.is_some(),
         );
         Ok(primary)
+    }
+
+    pub(crate) fn can_automatically_crossfade(
+        &self,
+        outgoing: VoiceId,
+        route: VisualCrossfadeRoute<'_>,
+        needs_slot: bool,
+    ) -> bool {
+        let mut outputs: Vec<_> = route.output_ids.iter()
+            .filter(|id| !id.trim().is_empty())
+            .cloned()
+            .collect();
+        if outputs.is_empty() {
+            if let Some((id, _)) = self.pipeline_for_output(route.output_id) {
+                outputs.push(id);
+            }
+        }
+        self.automatic_crossfade_matches(outgoing, &outputs, route.layer_style)
+            && (!needs_slot || outputs.iter().all(|id| {
+                self.pipeline_for_output(Some(id)).is_some_and(|(_, pipeline)| {
+                    pipeline.slot_registry.can_allocate_without_eviction()
+                })
+            }))
+    }
+
+    fn automatic_crossfade_matches(
+        &self,
+        outgoing: VoiceId,
+        outputs: &[String],
+        layer_style: LayerStyle,
+    ) -> bool {
+        if outputs.is_empty() || layer_style.blend_mode != BlendMode::Normal {
+            return false;
+        }
+        if self.crossfades.lock().ok().is_some_and(|fades| {
+            fades.iter().any(|fade| fade.outgoing == outgoing || fade.incoming == outgoing)
+        }) {
+            return false;
+        }
+        let Some(members) = self.crossfade_slots(outgoing) else {
+            return false;
+        };
+        let voice_outputs = self.voice_outputs.lock().unwrap();
+        let routes: HashSet<_> = members.iter()
+            .filter_map(|(id, _)| voice_outputs.get(id))
+            .collect();
+        routes == outputs.iter().collect()
+            && members.iter().all(|(id, slot)| {
+                slot.state.lock().ok().is_some_and(|state| {
+                    state.voice_id == Some(*id)
+                        && state.file_loaded
+                        && !state.pending_unload
+                        && state.pending_reveal.is_none()
+                        && state.blend_mode == BlendMode::Normal
+                        && state.layer_key.band == slot::resolve_layer_band(layer_style.layer)
+                })
+            })
+    }
+
+    pub(crate) fn crossfade_preloaded(
+        &self,
+        incoming: VoiceId,
+        fade: AutomaticVisualCrossfade,
+        style: LayerStyle,
+    ) -> bool {
+        let Some(members) = self.crossfade_slots(incoming) else {
+            return false;
+        };
+        let voice_outputs = self.voice_outputs.lock().unwrap();
+        let outputs = members.iter().map(|(id, _)| voice_outputs.get(id).cloned())
+            .collect::<Option<Vec<_>>>();
+        drop(voice_outputs);
+        let Some(outputs) = outputs else { return false };
+        if !self.automatic_crossfade_matches(fade.outgoing, &outputs, style) {
+            return false;
+        }
+        let mut cover_is_opaque = style.black_bars && style.opacity >= 1.0;
+        let states = members.iter().map(|(id, slot)| {
+            let state = slot.state.lock().ok()?;
+            (state.voice_id == Some(*id) && state.preloaded && state.pending_reveal.is_some()).then_some(state)
+        }).collect::<Option<Vec<_>>>();
+        let Some(states) = states else { return false };
+        for mut state in states {
+            cover_is_opaque &= !state.geometry.has_crop() && state.presentation_video_layout.is_none();
+            state.preloaded = false;
+            state.crossfade_deferred = true;
+            if state.file_loaded && !state.crossfade_ready {
+                state.reveal_deadline = Some(Instant::now() + Duration::from_millis(2500));
+            }
+        }
+        self.queue_crossfade(
+            incoming, Some((fade.outgoing, fade.duration_ms)), fade.duration_ms, cover_is_opaque, true,
+        );
+        true
+    }
+
+    pub(crate) fn is_automatic_crossfade_outgoing(&self, voice: VoiceId) -> bool {
+        self.crossfades.lock().ok().is_some_and(|fades| {
+            fades.iter().any(|fade| fade.automatic && fade.outgoing == voice)
+        })
+    }
+
+    pub(crate) fn is_waiting_for_crossfade_reveal(&self, voice: VoiceId) -> bool {
+        self.crossfades.lock().ok().is_some_and(|fades| {
+            fades.iter().any(|fade| fade.automatic && fade.incoming == voice && fade.finish_at.is_none())
+        })
     }
 
     fn crossfade_outgoing(
@@ -2572,17 +2699,31 @@ impl OutputEngine {
         }).collect()
     }
 
+    fn set_crossfade_hold(&self, id: VoiceId, slot: &Arc<slot::VideoSlot>, hold: bool) -> bool {
+        self.pipeline_for_voice(id).is_some_and(|pipeline| {
+            pipeline.enter_mpv_call().is_some_and(|_permit| slot::set_crossfade_hold(slot, id, hold))
+        })
+    }
+
     fn queue_crossfade(
         &self,
         incoming: VoiceId,
         outgoing: Option<(VoiceId, u32)>,
         duration_in_ms: u32,
         cover_is_opaque: bool,
+        automatic: bool,
     ) {
         let Some((outgoing, duration_out_ms)) = outgoing else {
             return;
         };
         if let Ok(mut crossfades) = self.crossfades.lock() {
+            if automatic {
+                if let Some(members) = self.crossfade_slots(outgoing) {
+                    for (id, slot) in members {
+                        self.set_crossfade_hold(id, &slot, true);
+                    }
+                }
+            }
             crossfades.push(PendingCrossfade {
                 incoming,
                 outgoing,
@@ -2591,6 +2732,8 @@ impl OutputEngine {
                 cover_is_opaque,
                 waiting_until: Instant::now() + Duration::from_secs(3),
                 finish_at: None,
+                automatic,
+                paused_at: None,
             });
         }
     }
@@ -2602,8 +2745,51 @@ impl OutputEngine {
         let now = Instant::now();
         crossfades.retain_mut(|fade| {
             let outgoing = self.crossfade_slots(fade.outgoing);
+            let incoming = self.crossfade_slots(fade.incoming);
+            if fade.automatic {
+                if let (Some(outgoing), Some(incoming)) = (&outgoing, &incoming) {
+                    let members = outgoing.iter().chain(incoming);
+                    let paused = members.clone().any(|(id, slot)| slot::crossfade_is_paused(slot, *id));
+                    if paused {
+                        if fade.paused_at.is_none() {
+                            fade.paused_at = Some(now);
+                            for (id, slot) in members {
+                                slot::pause_crossfade_animation(slot, *id, true);
+                            }
+                        }
+                        return true;
+                    }
+                    if let Some(paused_at) = fade.paused_at.take() {
+                        let elapsed = now.duration_since(paused_at);
+                        fade.waiting_until += elapsed;
+                        if let Some(finish_at) = &mut fade.finish_at {
+                            *finish_at += elapsed;
+                        }
+                        for (id, slot) in members {
+                            slot::pause_crossfade_animation(slot, *id, false);
+                        }
+                    }
+                }
+                if incoming.is_none() && fade.finish_at.is_none() {
+                    if let Some(outgoing) = outgoing {
+                        let mut reached_eof = false;
+                        for (id, slot) in outgoing {
+                            slot::pause_crossfade_animation(&slot, id, false);
+                            reached_eof |= self.set_crossfade_hold(id, &slot, false);
+                        }
+                        if reached_eof {
+                            self.stop_content(fade.outgoing, 0, 10);
+                            out.push(OutputStatus::CrossfadeCompleted { voice_id: fade.outgoing });
+                        }
+                    }
+                    return false;
+                }
+            }
             if let Some(finish_at) = fade.finish_at {
                 if outgoing.is_none() {
+                    for (id, slot) in incoming.unwrap_or_default() {
+                        slot::pause_crossfade_animation(&slot, id, false);
+                    }
                     return false;
                 }
                 if now < finish_at {
@@ -2613,12 +2799,17 @@ impl OutputEngine {
                 out.push(OutputStatus::CrossfadeCompleted { voice_id: fade.outgoing });
                 return false;
             }
-            let Some(incoming) = self.crossfade_slots(fade.incoming) else {
+            let Some(incoming) = incoming else {
                 return false;
             };
             if outgoing.is_none() || now >= fade.waiting_until {
                 for (id, slot) in incoming {
+                    slot::pause_crossfade_animation(&slot, id, false);
                     slot::reveal_crossfade(&slot, id, None);
+                }
+                if fade.automatic && outgoing.is_some() {
+                    self.stop_content(fade.outgoing, 0, 10);
+                    out.push(OutputStatus::CrossfadeCompleted { voice_id: fade.outgoing });
                 }
                 return false;
             }
@@ -3103,12 +3294,40 @@ impl OutputEngine {
         let Some(slot) = slot::slot_for_voice(&output.slot_registry, voice_id) else {
             return;
         };
-        apply_scalar_geometry(&slot.lib, slot.mpv_ctx.0, geometry);
-        if let Ok(mut state) = slot.state.lock() {
-            state.geometry = *geometry;
+        let Ok(mut state) = slot.state.lock() else { return };
+        if state.voice_id != Some(voice_id) {
+            return;
+        }
+        state.geometry = *geometry;
+        let uses_image_effect = state.uses_image_effect();
+        drop(state);
+        if !uses_image_effect {
+            apply_scalar_geometry(&slot.lib, slot.mpv_ctx.0, geometry);
         }
         output.render_runtime.mark_overlay_dirty();
         output.render_runtime.wake();
+    }
+
+    pub fn set_image_effect(&self, voice: VoiceId, effect: &ImageEffect) {
+        self.update_image_effect_slot(voice, |slot, member| slot::set_image_effect(slot, member, effect));
+    }
+
+    pub fn seek_image_effect(&self, voice: VoiceId, position_ms: u64) {
+        self.update_image_effect_slot(voice, |slot, member| slot::seek_image_effect(slot, member, position_ms));
+    }
+
+    fn update_image_effect_slot(&self, voice: VoiceId, update: impl Fn(&Arc<slot::VideoSlot>, VoiceId) -> bool) {
+        let members = self.voice_groups.lock().ok().and_then(|groups| groups.get(&voice).cloned());
+        let single = [voice];
+        for &member in members.as_deref().unwrap_or(&single) {
+            let Some(output) = self.pipeline_for_voice(member) else { continue };
+            let Some(_permit) = output.enter_mpv_call() else { continue };
+            if let Some(slot) = slot::slot_for_voice(&output.slot_registry, member) {
+                if update(&slot, member) {
+                    output.render_runtime.mark_overlay_dirty();
+                }
+            }
+        }
     }
 
     pub fn set_layer_props(&self, voice_id: VoiceId, style: &LayerStyle) {
@@ -3340,8 +3559,10 @@ impl OutputEngine {
         self.show_content(ContentRequest {
             preload: false,
             crossfade: None,
+            automatic_crossfade: None,
             file_path,
             is_image: false,
+            image_effect: None,
             playback_rate: 1.0,
             fade_in_ms: 0,
             loop_count,
@@ -3393,14 +3614,13 @@ impl OutputEngine {
             let Some(_permit) = output.enter_mpv_call() else {
                 return Ok(());
             };
-            let Some(ctx) =
-                slot::slot_for_voice(&output.slot_registry, voice_id).map(|slot| slot.mpv_ctx.0)
-            else {
+            let Some(slot) = slot::slot_for_voice(&output.slot_registry, voice_id) else {
                 return Ok(());
             };
+            slot::mark_crossfade_paused(&slot, voice_id, true);
             unsafe {
                 (output.mpv.lib.mpv_set_property_string)(
-                    ctx,
+                    slot.mpv_ctx.0,
                     cs("pause").as_ptr(),
                     cs("yes").as_ptr(),
                 );
@@ -3433,14 +3653,15 @@ impl OutputEngine {
             let Some(_permit) = output.enter_mpv_call() else {
                 return Ok(());
             };
-            let Some(ctx) =
-                slot::slot_for_voice(&output.slot_registry, voice_id).map(|slot| slot.mpv_ctx.0)
-            else {
+            let Some(slot) = slot::slot_for_voice(&output.slot_registry, voice_id) else {
                 return Ok(());
             };
+            if slot::mark_crossfade_paused(&slot, voice_id, false) {
+                return Ok(());
+            }
             unsafe {
                 (output.mpv.lib.mpv_set_property_string)(
-                    ctx,
+                    slot.mpv_ctx.0,
                     cs("pause").as_ptr(),
                     cs("no").as_ptr(),
                 );
@@ -4671,9 +4892,213 @@ fn expand_voice_group_members(
     }
 }
 
+#[cfg(all(test, windows))]
+fn native_output_test_app() -> tauri::App {
+    let mut context = tauri::generate_context!();
+    context.config_mut().app.windows.clear();
+    tauri::Builder::default().any_thread().build(context).unwrap()
+}
+
 #[cfg(test)]
 mod grouped_output_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires libmpv and a Windows OpenGL session"]
+    fn native_image_effect_renders_live_edits_and_paused_seeks() {
+        use crate::cue::{context::CueContext, image_cue::ImageCue, traits::{Cue, LiveVisualPatch}};
+        use crate::engine::dmx_engine::DmxEngine;
+        use crate::preferences::MachineAudioConfig;
+
+        let app = native_output_test_app();
+        let audio = AudioEngine::new_silent(&MachineAudioConfig::default());
+        let output = Arc::new(OutputEngine::new(audio.clone(), app.handle().clone()).unwrap());
+        let pipeline = output.default_pipeline().unwrap();
+        pipeline.network_output.store(true, Ordering::Relaxed);
+        assert!(pipeline.render_runtime.image_effect_supported());
+        assert!(pipeline.render_runtime.set_monitor_capture(true, 1));
+        let (events, _) = crossbeam_channel::unbounded();
+        let ctx = CueContext::new(
+            audio, output.clone(), events, 0, Vec::new(), None, None, Vec::new(),
+            Arc::new(DmxEngine::new()), Vec::new(), Vec::new(), Vec::new(), 256,
+        );
+
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(format!("qlisa-image-effect-{}.ppm", Uuid::new_v4())));
+        let mut image = b"P6\n96 54\n255\n".to_vec();
+        for _ in 0..54 {
+            for x in 0..96 {
+                image.extend(if x < 34 { [255, 0, 0] } else { [0, 255, 0] });
+            }
+        }
+        std::fs::write(&fixture.0, image).unwrap();
+        let mut cue = ImageCue::new();
+        cue.file_path = Some(fixture.0.clone());
+        cue.geometry.fit_mode = FitMode::Stretch;
+        cue.preload(&ctx).unwrap();
+        cue.go(&ctx).unwrap();
+        let voice = cue.playing_voice_id().unwrap();
+
+        let mut sequence = 0;
+        let mut expect_pixel = |green: bool, expected: u8| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut last_pixel = [0; 4];
+            let mut consecutive = 0;
+            while Instant::now() < deadline {
+                if let Some((latest, _, _, Some(frame))) = pipeline.render_runtime.monitor_frame_after(sequence, 1) {
+                    sequence = latest;
+                    let offset = (frame.stride * (frame.height / 2) + 4 * (frame.width * 28 / 100)) as usize;
+                    last_pixel.copy_from_slice(&frame.data[offset..offset + 4]);
+                    let (primary, other) = if green { (last_pixel[1], last_pixel[2]) }
+                        else { (last_pixel[2], last_pixel[1]) };
+                    let matches = primary.abs_diff(expected) < 18 && other < 40;
+                    consecutive = if matches { consecutive + 1 } else { 0 };
+                    if consecutive == 2 { return; }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("expected green={green} near {expected} in native output; observed BGRA {last_pixel:?}");
+        };
+        expect_pixel(false, 255);
+        cue.pause(&ctx).unwrap();
+        let once = |kind, strength, duration_ms| ImageEffectParams {
+            kind, strength, repeat: false, duration_ms, ..ImageEffectParams::default()
+        };
+        let mut effect = ImageEffect {
+            primary: once(ImageEffectKind::ZoomIn, 1.0, 1000),
+            additional: vec![
+                once(ImageEffectKind::LightBreathe, 0.25, 2000),
+                ImageEffectParams { center_x: 1.0, center_y: 1.0, ..once(ImageEffectKind::Vignette, 0.15, 250) },
+            ],
+        };
+        let patch = |effect| LiveVisualPatch { image_effect: Some(effect), ..LiveVisualPatch::default() };
+        cue.apply_live_visual_patch(patch(effect.clone()));
+        cue.refresh_live_visual(&ctx);
+        cue.seek(1000, &ctx);
+        expect_pixel(true, 217);
+        cue.seek(0, &ctx);
+        expect_pixel(false, 163);
+        cue.seek(1000, &ctx);
+        expect_pixel(true, 217);
+        effect.additional[1].strength = 0.55;
+        cue.apply_live_visual_patch(patch(effect));
+        cue.refresh_live_visual(&ctx);
+        expect_pixel(true, 115);
+        cue.apply_live_visual_patch(LiveVisualPatch { image_effect: Some(ImageEffect::default()), ..LiveVisualPatch::default() });
+        cue.refresh_live_visual(&ctx);
+        expect_pixel(false, 255);
+        assert_eq!(cue.playing_voice_id(), Some(voice));
+        cue.hard_stop(&ctx).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires installed FFmpeg, libmpv, and a Windows OpenGL session"]
+    fn native_video_crossfade_reveals_preloaded_and_fresh_media() {
+        use crate::cue::{context::CueContext, traits::Cue, types::ContinueMode, video_cue::VideoCue};
+        use crate::engine::dmx_engine::DmxEngine;
+        use crate::preferences::MachineAudioConfig;
+        use crate::show::{cue_list::CueList, transport::Transport};
+        use std::{os::windows::process::CommandExt, process::Command, thread};
+
+        struct FixtureDir(std::path::PathBuf);
+        impl Drop for FixtureDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture_path = std::env::temp_dir().join(format!("qlisa-crossfade-{}", Uuid::new_v4()));
+        std::fs::create_dir(&fixture_path).unwrap();
+        let fixtures = FixtureDir(fixture_path);
+
+        let app = native_output_test_app();
+        let audio = AudioEngine::new_silent(&MachineAudioConfig::default());
+        let output = Arc::new(OutputEngine::new(audio.clone(), app.handle().clone()).unwrap());
+        // Keep the native OpenGL surface hidden during the smoke test.
+        let pipeline = output.default_pipeline().unwrap();
+        pipeline.network_output.store(true, Ordering::Relaxed);
+        let (events, _) = crossbeam_channel::unbounded();
+        let ctx = CueContext::new(
+            audio, output.clone(), events, 0, Vec::new(), None, None, Vec::new(),
+            Arc::new(DmxEngine::new()), Vec::new(), Vec::new(), Vec::new(), 256,
+        );
+
+        let first = fixtures.0.join("first.mp4");
+        let second = fixtures.0.join("second.mp4");
+        let ffmpeg = crate::media_runtime::runtime_dir().join("ffmpeg.exe");
+        for (path, color) in [(&first, "red"), (&second, "blue")] {
+            let fixture = format!("color=c={color}:s=96x64:r=30:d=3");
+            let result = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &fixture, "-an", "-c:v", "mpeg4"])
+                .arg(path)
+                .creation_flags(0x08000000)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        }
+
+        for preload in [false, true] {
+            let mut first_cue = VideoCue::new();
+            first_cue.file_path = Some(first.clone());
+            first_cue.start_time = Some(Duration::from_millis(500));
+            first_cue.end_time = Some(Duration::from_millis(2_000));
+            first_cue.set_runtime_duration(Duration::from_secs(3));
+            first_cue.crossfade.out_ms = 700;
+            first_cue.set_continue_mode(ContinueMode::AutoFollow);
+            let first_id = first_cue.id();
+            let mut second_cue = VideoCue::new();
+            second_cue.file_path = Some(second.clone());
+            second_cue.set_runtime_duration(Duration::from_secs(3));
+            let second_id = second_cue.id();
+            if preload {
+                second_cue.preload(&ctx).unwrap();
+                assert_eq!(output.get_voice_opacity(second_cue.playing_voice_id().unwrap()), 0.0);
+            }
+            let mut list = CueList::new("Native crossfade");
+            list.push(Box::new(first_cue));
+            list.push(Box::new(second_cue));
+            let mut lists = [list];
+            let mut transport = Transport::new(ctx.clone());
+            transport.go(&mut lists[0]).unwrap();
+            let outgoing = lists[0].get(&first_id).unwrap().playing_voice_id().unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let incoming = loop {
+                assert!(Instant::now() < deadline, "automatic GO did not start: preload={preload}");
+                output.drain_status();
+                let result = transport.continue_visual_crossfade(&mut lists, 0, first_id).unwrap();
+                if result.fired == [second_id] {
+                    let position = output.voice_position_ms(outgoing).unwrap();
+                    assert!((1_300..2_000).contains(&position), "absolute source position: {position}");
+                    break lists[0].get(&second_id).unwrap().playing_voice_id().unwrap();
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+
+            let mut saw_blend = false;
+            loop {
+                assert!(Instant::now() < deadline, "crossfade did not complete: preload={preload}");
+                pipeline.render_runtime.wake();
+                let statuses = output.drain_status();
+                if statuses.iter().any(|status| matches!(status,
+                    OutputStatus::CrossfadeCompleted { voice_id } if *voice_id == outgoing))
+                {
+                    break;
+                }
+                let incoming_alpha = output.get_voice_opacity(incoming);
+                let outgoing_alpha = output.get_voice_opacity(outgoing);
+                assert!(outgoing_alpha > 0.0 || incoming_alpha > 0.0, "transition cut to black");
+                saw_blend |= (0.05..0.95).contains(&incoming_alpha) && outgoing_alpha > 0.0;
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(saw_blend, "no blended frame observed: preload={preload}");
+            output.stop_content(incoming, 0, 0);
+        }
+    }
 
     #[test]
     fn grouped_completion_waits_for_every_member_and_deduplicates() {

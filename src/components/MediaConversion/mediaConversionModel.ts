@@ -1,5 +1,61 @@
-import type { CueSummary, MediaConversionStatus, MediaInfo } from "../../lib/types";
+import type { CueSummary, MediaConversionJob, MediaConversionStatus, MediaInfo } from "../../lib/types";
 
+const MEDIA_CONVERSION_OPEN = "media-conversion-open";
+
+export type MediaConversionDialogRequest = MediaConversionJob | { cueIds: readonly string[]; infoOnly: boolean };
+
+export function requestMediaConversionDialog(request: MediaConversionDialogRequest, target: EventTarget = window) {
+  target.dispatchEvent(new CustomEvent(MEDIA_CONVERSION_OPEN, { detail: request }));
+}
+
+export function subscribeToMediaConversionDialogs(target: EventTarget, open: (request: MediaConversionDialogRequest) => void) {
+  const receive = (event: Event) => {
+    const request = (event as CustomEvent<MediaConversionDialogRequest>).detail;
+    if (request && typeof request === "object" && ("cueIds" in request ? Array.isArray(request.cueIds) && request.cueIds.length > 0 : Boolean(request.id))) {
+      open(request);
+    }
+  };
+  target.addEventListener(MEDIA_CONVERSION_OPEN, receive);
+  return () => target.removeEventListener(MEDIA_CONVERSION_OPEN, receive);
+}
+
+export function findMediaConversionCue(cues: readonly CueSummary[], id: string | null): CueSummary | undefined {
+  if (!id) return;
+  for (const cue of cues) {
+    if (cue.id === id) return cue;
+    const match = cue.children && findMediaConversionCue(cue.children, id);
+    if (match) return match;
+  }
+}
+
+export function resolveMediaConversionDialog(
+  request: MediaConversionDialogRequest,
+  cues: readonly CueSummary[],
+  jobs: readonly MediaConversionJob[],
+  batches: readonly (readonly string[])[],
+) {
+  if ("cueIds" in request) {
+    const targets = request.cueIds.map((id) => findMediaConversionCue(cues, id))
+      .filter((cue): cue is CueSummary => isConvertibleMediaCue(cue));
+    // Keep reopening a running or applied conversion from the cue menu.
+    const newestJobs = [...jobs].reverse();
+    const latest = request.infoOnly ? [] : targets.map((cue) => newestJobs.find((job) => job.cue_id === cue.id));
+    const batch = latest.filter((job): job is MediaConversionJob => Boolean(job));
+    const complete = batch.length === request.cueIds.length
+      && batch.every((job) => job.status === "queued" || job.status === "running" || job.applied_to_cue);
+    return { targets, job: targets.length === 1 && complete ? batch[0] : undefined, batch: complete ? batch : [], infoOnly: request.infoOnly };
+  }
+
+  const job = jobs.find((item) => item.id === request.id) ?? request;
+  const group = batches.find((ids) => ids.includes(job.id)) ?? [job.id];
+  const items = group.map((id) => jobs.find((item) => item.id === id)).filter((item): item is MediaConversionJob => Boolean(item));
+  const targets = items.map((item) => findMediaConversionCue(cues, item.cue_id));
+  if (items.length > 1 && targets.every((cue): cue is CueSummary => Boolean(cue))) {
+    return { targets, job: undefined, batch: items, infoOnly: false };
+  }
+  const cue = findMediaConversionCue(cues, job.cue_id);
+  return { targets: cue ? [cue] : [], job, batch: [], infoOnly: false };
+}
 export type MediaConversionEnqueueFailure = { cue_id: string; cue_name: string; error: string };
 
 export function resolveMediaConversionEnqueueResults<T>(

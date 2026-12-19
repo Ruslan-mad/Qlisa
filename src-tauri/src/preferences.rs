@@ -499,6 +499,46 @@ pub enum TimerPosition {
     BottomRight,
 }
 
+/// Machine-global appearance of a selected cue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CueSelectionHighlight {
+    pub border_color: String,
+    pub border_width_px: i32,
+    pub ends_enabled: bool,
+    pub ends_color: String,
+}
+
+impl Default for CueSelectionHighlight {
+    fn default() -> Self {
+        Self {
+            border_color: "#ffffff".into(),
+            border_width_px: 1,
+            ends_enabled: false,
+            ends_color: "#ffbd47".into(),
+        }
+    }
+}
+
+impl CueSelectionHighlight {
+    pub(crate) fn normalize(&mut self) {
+        let defaults = Self::default();
+        self.border_color = Self::normalize_color(&self.border_color, defaults.border_color);
+        self.border_width_px = self.border_width_px.clamp(1, 4);
+        self.ends_color = Self::normalize_color(&self.ends_color, defaults.ends_color);
+    }
+
+    fn normalize_color(color: &str, fallback: String) -> String {
+        let color = color.trim();
+        match color.strip_prefix('#') {
+            Some(hex) if hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+                color.to_ascii_lowercase()
+            }
+            _ => fallback,
+        }
+    }
+}
+
 /// Display preferences (output surface, colour theme, …).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisplayPreferences {
@@ -571,6 +611,9 @@ pub struct DisplayPreferences {
     /// How a cue's colour tag is rendered in the Cue List (stripe vs full row).
     #[serde(default)]
     pub cue_color_style: CueColorStyle,
+
+    #[serde(default)]
+    pub cue_selection_highlight: CueSelectionHighlight,
 
     /// Global projector-alignment transform (Preferences → Display), composed
     /// on top of every cue's own geometry by the output engine.
@@ -819,6 +862,7 @@ impl Default for DisplayPreferences {
             timer_floating: false,
             theme: Self::default_theme(),
             cue_color_style: CueColorStyle::default(),
+            cue_selection_highlight: CueSelectionHighlight::default(),
             output_transform: crate::engine::output_engine::OutputTransform::default(),
             output_destinations: vec![OutputDestination {
                 id: "default".into(),
@@ -865,14 +909,13 @@ pub fn inject_runtime_audio_buffer_size(preferences: &mut AppPreferences, buffer
     preferences.audio.audio_buffer_size = buffer_size;
 }
 
-/// Repair the small amount of output structure that old or hand-edited
-/// Preferences files may violate. Existing entries keep their order and
-/// values; only unusable IDs, duplicate IDs, names, and an invalid default
-/// are repaired. Returns whether the serialized tree changed.
+/// Repair invalid display preferences in old or hand-edited files.
+/// Returns whether the serialized tree changed.
 pub fn normalize_global_preferences(preferences: &mut AppPreferences) -> bool {
     let before = serde_json::to_value(&*preferences).ok();
     preferences.display.migrate_outputs();
     preferences.display.status_bar.normalize();
+    preferences.display.cue_selection_highlight.normalize();
 
     let mut seen_ids = std::collections::HashSet::new();
     preferences.display.output_destinations.retain(|destination| {
@@ -960,6 +1003,31 @@ pub fn resolve_global_preferences(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cue_selection_highlight_defaults_and_normalizes() {
+        let legacy: DisplayPreferences = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy.cue_selection_highlight, CueSelectionHighlight::default());
+
+        let mut preferences: AppPreferences = serde_json::from_value(serde_json::json!({
+            "display": {
+                "cue_selection_highlight": {
+                    "border_color": " #2FE6E7 ",
+                    "border_width_px": 9,
+                    "ends_enabled": true,
+                    "ends_color": "invalid"
+                }
+            }
+        })).unwrap();
+        assert!(normalize_global_preferences(&mut preferences));
+        assert_eq!(preferences.display.cue_selection_highlight, CueSelectionHighlight {
+            border_color: "#2fe6e7".into(),
+            border_width_px: 4,
+            ends_enabled: true,
+            ends_color: "#ffbd47".into(),
+        });
+        assert!(!normalize_global_preferences(&mut preferences));
+    }
 
     fn destination(id: &str, name: &str) -> OutputDestination {
         let mut output = DisplayPreferences::default().output_destinations.remove(0);

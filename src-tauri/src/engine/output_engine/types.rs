@@ -1,5 +1,6 @@
 //! Data types shared across the output_engine module.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -383,8 +384,10 @@ impl TestPattern {
 pub struct ContentRequest<'a> {
     /// Absent for sources that cannot participate in automatic transitions.
     pub crossfade: Option<VisualCrossfade>,
+    pub automatic_crossfade: Option<AutomaticVisualCrossfade>,
     pub file_path: &'a Path,
     pub is_image: bool,
+    pub image_effect: Option<super::ImageEffect>,
     /// mpv playback speed multiplier. Always applied per load to prevent a
     /// pooled slot from inheriting the previous cue's speed.
     pub playback_rate: f64,
@@ -439,6 +442,41 @@ pub struct ContentRequest<'a> {
 // ---------------------------------------------------------------------------
 // OutputStatus
 // ---------------------------------------------------------------------------
+
+/// Replace the exact voice selected by the automatic continuation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutomaticVisualCrossfade {
+    pub outgoing: VoiceId,
+    pub duration_ms: u32,
+}
+
+pub struct VisualCrossfadeRoute<'a> {
+    pub output_id: Option<&'a str>,
+    pub output_ids: &'a [String],
+    pub layer_style: LayerStyle,
+}
+
+impl VisualCrossfadeRoute<'_> {
+    pub(crate) fn matches_authored_route(&self, other: &Self) -> bool {
+        use super::{blend::BlendMode, slot::resolve_layer_band};
+
+        self.layer_style.blend_mode == BlendMode::Normal
+            && other.layer_style.blend_mode == BlendMode::Normal
+            && resolve_layer_band(self.layer_style.layer) == resolve_layer_band(other.layer_style.layer)
+            && self.authored_outputs() == other.authored_outputs()
+    }
+
+    fn authored_outputs(&self) -> HashSet<&str> {
+        let mut outputs: HashSet<_> = self.output_ids.iter()
+            .map(String::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .collect();
+        if outputs.is_empty() {
+            outputs.extend(self.output_id);
+        }
+        outputs
+    }
+}
 
 /// Authored visual transition durations in milliseconds.
 #[derive(Debug, Clone, Copy, Default)]

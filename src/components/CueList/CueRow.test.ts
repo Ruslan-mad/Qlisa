@@ -1,22 +1,22 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CueSummary } from "../../lib/types";
+import type { CueSelectionHighlight, CueSummary } from "../../lib/types";
 import { setLocale } from "../../i18n";
 import { CueRow } from "./CueRow";
 import type { ColumnDef } from "./columns";
 
 const { timingState, workspaceState } = vi.hoisted(() => ({
   timingState: { current: null as unknown },
-  workspaceState: { theme: "stage" },
+  workspaceState: { theme: "stage", cue_selection_highlight: undefined as CueSelectionHighlight | undefined },
 }));
 vi.mock("../../stores/timingStore", () => ({
   useTimingStore: (selector: (state: { timings: Record<string, unknown> }) => unknown) =>
     selector({ timings: { "cue-1": timingState.current } }),
 }));
 vi.mock("../../stores/workspaceStore", () => ({
-  useWorkspaceStore: (selector: (state: { playedCueIds: Set<string>; displayPrefs: { theme: string } }) => unknown) =>
-    selector({ playedCueIds: new Set(), displayPrefs: { theme: workspaceState.theme } }),
+  useWorkspaceStore: (selector: (state: { playedCueIds: Set<string>; displayPrefs: typeof workspaceState }) => unknown) =>
+    selector({ playedCueIds: new Set(), displayPrefs: workspaceState }),
 }));
 
 const columns: ColumnDef[] = [
@@ -77,6 +77,7 @@ afterEach(() => {
   timingState.current = null;
   setLocale("en");
   workspaceState.theme = "stage";
+  workspaceState.cue_selection_highlight = undefined;
 });
 
 describe("CueRow transport markers", () => {
@@ -214,14 +215,29 @@ describe("CueRow Stage authored colours", () => {
     expect(white.split("color-mix(in srgb, #f1f5f9 20%, var(--wc-bg-group))")).toHaveLength(3);
   });
 
-  it("keeps selection and drag states distinct from the authored tint", () => {
+  it("draws the default outline over the authored tint and gives drag targets priority", () => {
     const selected = renderRow("running", { theme: "stage", color: "green", cueColorStyle: "full_row", stickyRight: true, isSelected: true });
-    expect(selected).toContain("background:var(--wc-bg-selected)");
-    expect(selected).not.toContain("color-mix(in srgb");
+    expect(selected).toContain("background:color-mix(in srgb, #22c55e 28%, var(--wc-bg-app))");
+    expect(selected).toContain("box-shadow:inset 0 0 0 1px #ffffff;");
+    expect(selected).toContain("position:sticky;left:0;width:min(100%, var(--cue-list-scrollport-width, 100%));height:100%");
+    expect(selected).not.toContain("background:var(--wc-bg-selected)");
 
-    const dragged = renderRow("running", { theme: "stage", color: "green", cueColorStyle: "full_row", isDragOver: true, isDisabled: true });
+    const dragged = renderRow("running", { theme: "stage", color: "green", cueColorStyle: "full_row", isSelected: true, isDragOver: true, isDisabled: true });
     expect(dragged).toContain("background:var(--wc-bg-drag-over)");
     expect(dragged).toContain("opacity:0.55");
+    expect(dragged).not.toContain("box-shadow:inset 0 0 0 1px #ffffff;");
+  });
+
+  it("uses the configured outline and optional end caps", () => {
+    workspaceState.cue_selection_highlight = {
+      border_color: "#2fe6e7",
+      border_width_px: 4,
+      ends_enabled: true,
+      ends_color: "#ffbd47",
+    };
+    const selected = renderRow("standby", { isSelected: true });
+    expect(selected).toContain("box-shadow:inset 7px 0 #ffbd47, inset -7px 0 #ffbd47, inset 0 0 0 4px #2fe6e7;");
+    expect(renderRow()).not.toContain("#2fe6e7");
   });
 
   it("leaves legacy running backgrounds unchanged", () => {

@@ -68,17 +68,6 @@
   min-width: 248px;
 }
 
-.stage-transport-secondary > .stage-transport-conversion-status {
-  flex-shrink: 1 !important;
-  min-width: 0;
-}
-
-.stage-transport-conversion-status > button {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .stage-transport-timecode-status {
   min-width: 0;
   flex-shrink: 1;
@@ -92,8 +81,7 @@
   white-space: nowrap;
 }
 
-.stage-transport-timecode-compact,
-.stage-transport-conversion-glyph {
+.stage-transport-timecode-compact {
   display: none;
 }
 
@@ -105,10 +93,6 @@
   .stage-running-cues { min-width: 0 !important; }
   .stage-transport-right { gap: 4px; }
   .stage-transport-secondary { gap: 2px !important; }
-  .stage-transport-conversion-status { max-width: 32px; }
-  .stage-transport-conversion-status > button { padding: 3px 5px; }
-  .stage-transport-conversion-label { display: none; }
-  .stage-transport-conversion-glyph { display: inline; }
   .stage-transport-timecode-status { max-width: 40px; overflow: hidden; gap: 3px !important; padding: 2px 4px !important; }
   .stage-transport-timecode-full,
   .stage-transport-timecode-rate { display: none !important; }

@@ -1,8 +1,24 @@
-import type { NormalizationOptions, NormalizationProfile } from "../../lib/types";
-import type { CueType } from "../../lib/types";
+import type { CueSummary, CueType, NormalizationOptions, NormalizationProfile } from "../../lib/types";
+
+export type NormalizationCue = Pick<CueSummary,
+  "id" | "name" | "cue_type" | "file_path" | "media_source_revision" | "start_time_ms" | "end_time_ms" | "normalization"
+> & { rate?: unknown };
+
+export function normalizationSource(cue: NormalizationCue) {
+  return {
+    media_source_revision: cue.media_source_revision,
+    start_time_ms: cue.start_time_ms ?? null,
+    end_time_ms: cue.end_time_ms ?? null,
+    rate: typeof cue.rate === "number" && cue.rate > 0 ? cue.rate : 1,
+  };
+}
+
+export function normalizationSourceKey(cue: NormalizationCue): string {
+  return JSON.stringify([cue.id, cue.file_path, normalizationSource(cue)]);
+}
 
 export const DEFAULT_NORMALIZATION_OPTIONS: NormalizationOptions = {
-  mode: "peak", target_db: -1, peak_limit_db: -1,
+  mode: "peak", target_db: 20 * Math.log10(0.99), peak_limit_db: -1,
 };
 
 /** Keep the operator's draft when the same cue loses its stored profile. */
@@ -91,8 +107,8 @@ export function normalizationPreviewIssue(candidate: NormalizationProfile, optio
 }
 
 export function normalizationErrorKey(error: unknown): string {
-  const raw = typeof error === "string" ? error : (error && typeof error === "object" && "code" in error ? String(error.code) : "");
-  const code = raw.split(":", 1)[0].trim();
+  const raw = typeof error === "string" ? error : (error && typeof error === "object" && "code" in error ? String(error.code) : error instanceof Error ? error.message : "");
+  const code = raw.replace(/^Error:\s*/, "").split(":", 1)[0].trim();
   const known = ["NO_AUDIO_TRACK", "NO_VIDEO_TRACK", "SILENT_AUDIO", "LOUDNESS_UNAVAILABLE", "GAIN_OUT_OF_RANGE", "STALE_SOURCE", "CANCELLED", "MISSING_RUNTIME", "ANALYSIS_FAILED", "RENDER_FAILED", "INVALID_SETTINGS", "ANALYSIS_BUSY", "FRAGMENT_REQUIRES_SAVE_AS", "OVERWRITE_CONFIRMATION_REQUIRED", "ACTIVE_ALIAS", "UNSUPPORTED_CONTAINER", "VALIDATION_FAILED", "OUTPUT_FAILED", "TARGET_SAME_SOURCE", "TARGET_REFERENCED"];
   return known.includes(code) ? `normalization.errors.${code}` : "normalization.errors.ANALYSIS_FAILED";
 }

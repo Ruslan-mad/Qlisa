@@ -7,6 +7,7 @@ import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialo
 import { CueListView } from "./components/CueList/CueListView";
 import { ActionMenu } from "./components/CueList/ActionMenu";
 import { EditMenu } from "./components/MenuBar/EditMenu";
+import { HistoryButton } from "./components/History/HistoryButton";
 import { CartView } from "./components/CueList/CartView";
 import { ShowModeView } from "./components/ShowMode/ShowModeView";
 import { ActiveCuesView } from "./components/ActiveCues/ActiveCuesView";
@@ -1847,9 +1848,9 @@ export default function App() {
             }
             void getCurrentWindow().startDragging();
           }}
-          style={{ display: "flex", alignItems: "center", height: 64, padding: "0 12px", gap: 12, position: "relative", zIndex: 2 }}
+          style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) max-content minmax(max-content, 1fr)", alignItems: "center", height: 64, padding: "0 12px", gap: 12, position: "relative", zIndex: 2 }}
         >
-          <div style={{ flex: "1 1 0", maxWidth: "max(0px, calc(50% - 125px))", minWidth: 0, position: "relative", display: "flex", alignItems: "center", gap: 10, overflow: "hidden" }}>
+          <div style={{ minWidth: 0, position: "relative", display: "flex", alignItems: "center", gap: 10, overflow: "hidden" }}>
             <div style={{ flexShrink: 0, pointerEvents: "none", display: "flex" }}>
               <InkueMark size={30} />
             </div>
@@ -1864,13 +1865,11 @@ export default function App() {
               </button>
             )}
           </div>
-        <div
-          onPointerDown={(event) => event.stopPropagation()}
-          style={{ position: "absolute", left: "50%", top: "50%", transform: "translate(-50%, -50%)", display: "flex", alignItems: "center" }}
-        >
-          <FullscreenControl />
-        </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 14, flexShrink: 0, marginLeft: "auto" }}>
+          <div onPointerDown={(event) => event.stopPropagation()} style={{ display: "flex", alignItems: "center" }}>
+            <FullscreenControl />
+          </div>
+          <div style={{ display: "flex", alignItems: "center", justifySelf: "end", gap: 14 }}>
+            <HistoryButton onRefresh={handleEditRefresh} />
             <button type="button" onClick={() => void openPreferencesWindow()} title={`${t("app.preferences")} (Ctrl+,)`} aria-label={t("app.preferences")} style={{ display: "inline-flex", alignItems: "center", gap: 7, flexShrink: 0, background: "var(--wc-bg-hover)", border: "1px solid var(--wc-border-strong)", borderRadius: 6, color: "var(--wc-text)", padding: "8px 13px", cursor: "pointer", fontSize: 13 }}>
               <Gear size={17} weight="regular" aria-hidden="true" />{t("menus.settings")}
             </button>

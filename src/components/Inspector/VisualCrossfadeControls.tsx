@@ -26,8 +26,8 @@ export function VisualCrossfadeControls({
     <Section
       title={isRu ? "Визуальный кроссфейд" : "Visual crossfade"}
       hint={isRu
-        ? "При запуске кью на том же слое и на тех же выходах длительность перехода задаёт его «Вход». Если вход выключен, новый кью появляется сразу, а предыдущий уходит за время «Выхода»."
-        : "When a cue starts on the same layer and outputs, its In time sets the transition duration. If In is off, the new cue appears immediately and the previous cue fades for its Out time."}
+        ? "Для перехода на том же слое и выходах задайте «Выход» текущего кью. Auto-Follow и обычный плейлист запускают следующий кью заранее, если между кью нет заданной паузы. Длительность задаёт «Вход» следующего кью или «Выход» текущего."
+        : "Set Out on the current cue to crossfade on matching layers and outputs. Auto-Follow and regular playlists start the next cue early when there are no waits between cues. The transition uses the next cue’s In time or the current cue’s Out time."}
     >
       <Grid2>
         <MiniField label={isRu ? "Кроссфейд входа (с)" : "Crossfade In (s)"}>

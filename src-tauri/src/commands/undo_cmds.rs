@@ -16,10 +16,10 @@ use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
 use crate::{
-    cue::registry::CueRegistry,
+    cue::{registry::CueRegistry, traits::Cue},
     show::{
         cue_list::CueList,
-        undo_stack::{CueSnapshot, DecodedAudio, Snapshot},
+        undo_stack::{references, CueHistoryEntry, CueSnapshot, DecodedAudio, HistoryError, Snapshot},
     },
     state::AppState,
 };
@@ -47,6 +47,7 @@ pub fn take_snapshot(cue_list: &CueList) -> Snapshot {
     let mut decoded_audio = HashMap::new();
     collect_decoded(&cue_list.cues, &mut decoded_audio);
     Snapshot {
+        cue_list_id: cue_list.id,
         cues: cue_list
             .cues
             .iter()
@@ -78,16 +79,19 @@ fn restore_snapshot(
     }
 
     let Snapshot {
+        cue_list_id,
         cues,
         decoded_audio,
         playhead_id,
     } = snapshot;
-    cue_list.cues.clear();
+    anyhow::ensure!(cue_list_id == cue_list.id, "Snapshot belongs to a different cue list");
+    let mut rebuilt = Vec::with_capacity(cues.len());
     for cs in cues {
         let mut cue = registry.from_json(cs.json)?;
         restore_decoded(cue.as_mut(), &decoded_audio);
-        cue_list.cues.push(cue);
+        rebuilt.push(cue);
     }
+    cue_list.cues = rebuilt;
     // Restore playhead; clear it if the referenced cue no longer exists.
     cue_list.playhead_cue_id = playhead_id
         .filter(|id| cue_list.cues.iter().any(|c| c.id() == *id));
@@ -101,7 +105,11 @@ pub(crate) fn ensure_transport_safe(
     cue_list: &CueList,
     loading_cues: &HashSet<Uuid>,
 ) -> Result<(), String> {
-    fn visit(cues: &[Box<dyn crate::cue::traits::Cue>], loading: &HashSet<Uuid>) -> Option<String> {
+    ensure_cues_safe(&cue_list.cues, loading_cues)
+}
+
+fn ensure_cues_safe(cues: &[Box<dyn Cue>], loading_cues: &HashSet<Uuid>) -> Result<(), String> {
+    fn visit(cues: &[Box<dyn Cue>], loading: &HashSet<Uuid>) -> Option<String> {
         for cue in cues {
             let id = cue.id();
             if loading.contains(&id) {
@@ -121,133 +129,221 @@ pub(crate) fn ensure_transport_safe(
         }
         None
     }
-    visit(&cue_list.cues, loading_cues).map_or(Ok(()), Err)
+    visit(cues, loading_cues).map_or(Ok(()), Err)
 }
 
-/// Capture the current cue list state and push it onto the undo stack.
-///
-/// **Call this at the very start of every mutating command, before applying
-/// any change.**  The function acquires and releases the workspace lock
-/// separately from the undo_stack lock so no deadlock is possible.
-pub fn push_current_snapshot(state: &AppState) -> Result<(), String> {
-    // 1. Briefly lock the workspace to read the current state.
-    let snapshot = {
-        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
-        let cl = ws.active_cue_list().ok_or("No active cue list")?;
-        take_snapshot(cl)
-        // workspace lock released here
-    };
-    // 2. Push onto the undo stack (separate lock, no deadlock risk).
-    state
-        .undo_stack
-        .lock()
-        .map_err(|e| e.to_string())?
-        .push_action(snapshot);
+/// Use the registry to validate and build changed cues before replacing anything
+/// in the list. Reuse existing cue instances whose settings have not changed.
+fn apply_cue_history_snapshot(
+    snapshot: Snapshot,
+    list: &mut CueList,
+    registry: &CueRegistry,
+    loading: &HashSet<Uuid>,
+) -> Result<(), HistoryError> {
+    fn own_settings(cue: &dyn Cue) -> serde_json::Value {
+        let mut settings = cue.serialize();
+        if let Some(object) = settings.as_object_mut() {
+            object.remove("children");
+        }
+        settings
+    }
+
+    fn collect(cue: Box<dyn Cue>, cues: &mut HashMap<Uuid, Box<dyn Cue>>) {
+        let mut cue = cue;
+        if let Some(children) = cue.child_cues_mut() {
+            for child in std::mem::take(children) {
+                collect(child, cues);
+            }
+        }
+        cues.insert(cue.id(), cue);
+    }
+
+    fn reuse(mut next: Box<dyn Cue>, current: &mut HashMap<Uuid, Box<dyn Cue>>) -> Box<dyn Cue> {
+        let children = next.child_cues_mut().map(std::mem::take);
+        if let Some(old) = current.remove(&next.id()) {
+            if own_settings(old.as_ref()) == own_settings(next.as_ref()) {
+                next = old;
+            }
+        }
+        if let Some(children) = children {
+            if let Some(next_children) = next.child_cues_mut() {
+                *next_children = children.into_iter().map(|child| reuse(child, current)).collect();
+            }
+        }
+        next
+    }
+
+    let next_roots: HashMap<_, _> = snapshot.cues.iter().filter_map(|cue| {
+        let id = Uuid::parse_str(cue.json["id"].as_str()?).ok()?;
+        Some((id, cue.json.clone()))
+    }).collect();
+    let mut rebuilt = CueList::new("History");
+    rebuilt.id = list.id;
+    restore_snapshot(snapshot, &mut rebuilt, registry).map_err(|error| {
+        log::error!("Failed to rebuild cue history: {error}");
+        HistoryError::Restore
+    })?;
+    if list.cues.iter().map(|cue| cue.id()).ne(rebuilt.cues.iter().map(|cue| cue.id())) {
+        ensure_transport_safe(list, loading).map_err(|_| HistoryError::Active)?;
+    } else {
+        for old in &list.cues {
+            if next_roots.get(&old.id()).is_none_or(|next| old.serialize() != *next) {
+                ensure_cues_safe(std::slice::from_ref(old), loading).map_err(|_| HistoryError::Active)?;
+            }
+        }
+    }
+
+    let mut current = HashMap::new();
+    let mut intact = HashMap::new();
+    for cue in std::mem::take(&mut list.cues) {
+        if next_roots.get(&cue.id()).is_some_and(|next| cue.serialize() == *next) {
+            intact.insert(cue.id(), cue);
+        } else {
+            collect(cue, &mut current);
+        }
+    }
+    list.cues = rebuilt.cues.into_iter().map(|cue| {
+        intact.remove(&cue.id()).unwrap_or_else(|| reuse(cue, &mut current))
+    }).collect();
+    for id in current.keys() {
+        list.remove_continuation_plan(*id);
+    }
+    list.playhead_cue_id = rebuilt.playhead_cue_id;
+    Ok(())
+}
+/// Record a snapshot while the caller holds the workspace lock through the edit.
+pub fn push_current_snapshot(state: &AppState, workspace: &crate::show::Workspace) -> Result<(), String> {
+    let list = workspace.active_cue_list().ok_or("No active cue list")?;
+    state.undo_stack.lock().map_err(|error| error.to_string())?.push_action(take_snapshot(list));
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Undo / Redo
-// ---------------------------------------------------------------------------
+pub(super) fn clear_history(state: &AppState) -> Result<(), String> {
+    state.undo_stack.lock().map_err(|error| error.to_string())?.clear();
+    Ok(())
+}
 
-/// Whether there is at least one action that can be undone.
+#[tauri::command]
+pub fn get_cue_history(state: State<'_, AppState>) -> Result<Vec<CueHistoryEntry>, String> {
+    let workspace = state.workspace.lock().map_err(|error| error.to_string())?;
+    let list = workspace.active_cue_list().ok_or("No active cue list")?;
+    let current = take_snapshot(list);
+    let history = state.undo_stack.lock().map_err(|error| error.to_string())?.capture_history(list.id);
+    drop(workspace);
+    Ok(history.entries(&current))
+}
+
 #[tauri::command]
 pub fn can_undo(state: State<'_, AppState>) -> Result<bool, String> {
-    Ok(state
-        .undo_stack
-        .lock()
-        .map_err(|e| e.to_string())?
-        .can_undo())
+    let workspace = state.workspace.lock().map_err(|error| error.to_string())?;
+    let list = workspace.active_cue_list().ok_or("No active cue list")?;
+    let stack = state.undo_stack.lock().map_err(|error| error.to_string())?;
+    Ok(stack.latest_undo_target(&take_snapshot(list)).is_some())
 }
 
-/// Whether there is at least one action that can be re-done.
 #[tauri::command]
 pub fn can_redo(state: State<'_, AppState>) -> Result<bool, String> {
-    Ok(state
-        .undo_stack
-        .lock()
-        .map_err(|e| e.to_string())?
-        .can_redo())
+    let workspace = state.workspace.lock().map_err(|error| error.to_string())?;
+    let list = workspace.active_cue_list().ok_or("No active cue list")?;
+    let stack = state.undo_stack.lock().map_err(|error| error.to_string())?;
+    Ok(stack.redo_snapshot(list.id).is_some())
 }
 
-/// Restore the cue list to its state before the most-recent mutating action.
-#[tauri::command]
-pub fn undo(
-    state: State<'_, AppState>,
-    app_handle: tauri::AppHandle,
+enum HistoryDirection {
+    Undo,
+    Redo,
+}
+
+fn apply_history(
+    state: &AppState,
+    app_handle: &AppHandle,
+    direction: HistoryDirection,
 ) -> Result<(), String> {
     // Lock order: registry → workspace → loading_cues → undo_stack.
-    let registry = state.registry.lock().map_err(|e| e.to_string())?;
-    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
-    let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
-    let loading = state.loading_cues.lock().map_err(|e| e.to_string())?;
-    ensure_transport_safe(cue_list, &loading)?;
-    drop(loading);
-    let mut stack = state.undo_stack.lock().map_err(|e| e.to_string())?;
-    let current = take_snapshot(cue_list);
+    let registry = state.registry.lock().map_err(|error| error.to_string())?;
+    let mut workspace = state.workspace.lock().map_err(|error| error.to_string())?;
+    let list = workspace.active_cue_list_mut().ok_or("No active cue list")?;
+    let loading = state.loading_cues.lock().map_err(|error| error.to_string())?;
+    ensure_transport_safe(list, &loading)?;
+    let mut stack = state.undo_stack.lock().map_err(|error| error.to_string())?;
+    let current = take_snapshot(list);
 
-    if let Some(prev) = stack.undo(current) {
-        restore_snapshot(prev, cue_list, &registry).map_err(|e| e.to_string())?;
-        ws.mark_modified();
-    } else {
-        return Ok(()); // nothing to undo
+    match direction {
+        HistoryDirection::Redo => {
+            let Some(snapshot) = stack.redo_snapshot(list.id) else { return Ok(()) };
+            restore_snapshot(snapshot.clone(), list, &registry).map_err(|error| error.to_string())?;
+            stack.finish_redo(current);
+        }
+        HistoryDirection::Undo => {
+            let Some(index) = stack.latest_undo_target(&current) else { return Ok(()) };
+            let snapshot = stack.undo_snapshot(index).clone();
+            restore_snapshot(snapshot, list, &registry).map_err(|error| error.to_string())?;
+            stack.finish_undo(index, current);
+        }
     }
 
-    let playhead_id = ws
-        .active_cue_list()
-        .and_then(|cl| cl.playhead_cue_id)
-        .map(|id| id.to_string());
+    let playhead_id = list.playhead_cue_id;
+    workspace.mark_modified();
     drop(stack);
-    drop(ws);
+    drop(loading);
+    drop(workspace);
     drop(registry);
-
     let _ = app_handle.emit("workspace-modified", serde_json::json!({}));
-    let _ = app_handle.emit(
-        "playhead-moved",
-        serde_json::json!({ "cue_id": playhead_id }),
-    );
+    let _ = app_handle.emit("playhead-moved", serde_json::json!({ "cue_id": playhead_id }));
     Ok(())
 }
 
-/// Re-apply the most-recently undone action.
 #[tauri::command]
-pub fn redo(
-    state: State<'_, AppState>,
-    app_handle: tauri::AppHandle,
-) -> Result<(), String> {
-    // Lock order: registry → workspace → loading_cues → undo_stack.
-    let registry = state.registry.lock().map_err(|e| e.to_string())?;
-    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
-    let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
-    let loading = state.loading_cues.lock().map_err(|e| e.to_string())?;
-    ensure_transport_safe(cue_list, &loading)?;
-    drop(loading);
-    let mut stack = state.undo_stack.lock().map_err(|e| e.to_string())?;
-    let current = take_snapshot(cue_list);
-
-    if let Some(next) = stack.redo(current) {
-        restore_snapshot(next, cue_list, &registry).map_err(|e| e.to_string())?;
-        ws.mark_modified();
-    } else {
-        return Ok(()); // nothing to redo
-    }
-
-    let playhead_id = ws
-        .active_cue_list()
-        .and_then(|cl| cl.playhead_cue_id)
-        .map(|id| id.to_string());
-    drop(stack);
-    drop(ws);
-    drop(registry);
-
-    let _ = app_handle.emit("workspace-modified", serde_json::json!({}));
-    let _ = app_handle.emit(
-        "playhead-moved",
-        serde_json::json!({ "cue_id": playhead_id }),
-    );
-    Ok(())
+pub fn undo(state: State<'_, AppState>, app_handle: AppHandle) -> Result<(), String> {
+    apply_history(&state, &app_handle, HistoryDirection::Undo)
 }
 
+#[tauri::command]
+pub fn redo(state: State<'_, AppState>, app_handle: AppHandle) -> Result<(), String> {
+    apply_history(&state, &app_handle, HistoryDirection::Redo)
+}
+
+#[tauri::command]
+pub fn undo_cue_history(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+    expected_head_id: u64,
+    target_id: u64,
+) -> Result<(), HistoryError> {
+    let registry = state.registry.lock().map_err(|_| HistoryError::Restore)?;
+    let mut workspace = state.workspace.lock().map_err(|_| HistoryError::Restore)?;
+    let list = workspace.active_cue_list().ok_or(HistoryError::Stale)?;
+    let list_id = list.id;
+    let loading = state.loading_cues.lock().map_err(|_| HistoryError::Restore)?;
+    let mut stack = state.undo_stack.lock().map_err(|_| HistoryError::Restore)?;
+    let current = take_snapshot(list);
+    let (snapshot, removed, latest) = stack.undo_history_action(&current, expected_head_id, target_id)?;
+
+    if !removed.is_empty() && workspace.cue_lists.iter().filter(|other| other.id != list_id)
+        .flat_map(|other| &other.cues)
+        .any(|cue| references(&cue.serialize(), &removed))
+    {
+        return Err(HistoryError::Reference);
+    }
+
+    let list = workspace.active_cue_list_mut().ok_or(HistoryError::Stale)?;
+    apply_cue_history_snapshot(snapshot, list, &registry, &loading)?;
+    if let Some(index) = latest {
+        stack.finish_undo(index, current);
+    } else {
+        stack.push_action(current);
+    }
+
+    let playhead_id = list.playhead_cue_id;
+    workspace.mark_modified();
+    drop(stack);
+    drop(loading);
+    drop(workspace);
+    drop(registry);
+    let _ = app_handle.emit("workspace-modified", serde_json::json!({}));
+    let _ = app_handle.emit("playhead-moved", serde_json::json!({ "cue_id": playhead_id }));
+    Ok(())
+}
 // ---------------------------------------------------------------------------
 // Copy / Paste
 // ---------------------------------------------------------------------------
@@ -624,8 +720,8 @@ pub fn paste_cue(
     let anchor = after_cue_id
         .map(|value| value.parse::<Uuid>().map_err(|e| e.to_string()))
         .transpose()?;
-    push_current_snapshot(&state)?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     let pasted_ids = insert_pasted_cues(cue_list, prepared, anchor)?;
@@ -772,13 +868,18 @@ mod tests {
         let mut stack = UndoStack::new();
         stack.push_action(take_snapshot(&list));
         list.get_mut_recursive(&audio_id).unwrap().set_notes("changed".to_string());
-        let previous = stack.undo(take_snapshot(&list)).unwrap();
+        let current = take_snapshot(&list);
+        let target = stack.latest_undo_target(&current).unwrap();
+        let previous = stack.undo_snapshot(target).clone();
         restore_snapshot(previous, &mut list, &registry()).unwrap();
+        stack.finish_undo(target, current);
         assert_eq!(list.get_recursive(&audio_id).unwrap().extract_decoded_audio().unwrap().0.len(), 32);
         assert_eq!(list.get_recursive(&video_id).unwrap().extract_decoded_audio().unwrap().0.len(), 64);
 
-        let next = stack.redo(take_snapshot(&list)).unwrap();
+        let current = take_snapshot(&list);
+        let next = stack.redo_snapshot(list.id).unwrap().clone();
         restore_snapshot(next, &mut list, &registry()).unwrap();
+        stack.finish_redo(current);
         assert_eq!(list.get_recursive(&audio_id).unwrap().notes(), "changed");
         assert_eq!(list.get_recursive(&audio_id).unwrap().extract_decoded_audio().unwrap().0.len(), 32);
         assert_eq!(list.get_recursive(&video_id).unwrap().extract_decoded_audio().unwrap().0.len(), 64);
@@ -808,5 +909,27 @@ mod tests {
         });
         assert!(ensure_transport_safe(&list, &HashSet::new()).is_ok());
         assert!(ensure_transport_safe(&list, &HashSet::from([child_id])).is_err());
+    }
+    #[test]
+    fn history_edit_preserves_an_unrelated_running_group() {
+        let mut playing = AudioCue::new();
+        let playing_id = playing.id();
+        playing.restore_runtime_state(RuntimeState {
+            state: CueState::Running,
+            voice_id: None,
+            started_at: None,
+            action_started_at: None,
+        });
+        let mut group = GroupCue::new();
+        group.children.push(Box::new(playing));
+        let target = AudioCue::new();
+        let target_id = target.id();
+        let mut list = CueList::new("test");
+        list.cues.extend([Box::new(group) as Box<dyn Cue>, Box::new(target)]);
+        let mut next = take_snapshot(&list);
+        next.cues[1].json["name"] = serde_json::json!("Restored");
+        apply_cue_history_snapshot(next, &mut list, &registry(), &HashSet::new()).unwrap();
+        assert_eq!(list.get_recursive(&target_id).unwrap().serialize()["name"], "Restored");
+        assert_eq!(list.get_recursive(&playing_id).unwrap().state(), CueState::Running);
     }
 }

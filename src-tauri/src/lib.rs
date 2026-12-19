@@ -97,7 +97,7 @@ use commands::{
         step_presentation,
         seek_cue_media, set_master_volume, stop_all, stop_cue, stop_cue_explicit,
     },
-    undo_cmds::{can_redo, can_undo, copy_cue, copy_cues, paste_cue, redo, undo},
+    undo_cmds::{can_redo, can_undo, copy_cue, copy_cues, get_cue_history, paste_cue, redo, undo, undo_cue_history},
     workspace_cmds::{
         collect_and_save_workspace, get_workspace_info, import_qlab_workspace, load_workspace,
         new_workspace, save_workspace,
@@ -748,6 +748,8 @@ pub fn run() {
             redo,
             can_undo,
             can_redo,
+            get_cue_history,
+            undo_cue_history,
             copy_cue,
             copy_cues,
             paste_cue,

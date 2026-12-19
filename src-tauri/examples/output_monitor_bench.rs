@@ -327,9 +327,11 @@ fn configure_output(output: &OutputEngine, path: &Path, layers: u32, is_image: b
     for layer in 0..layers {
         output.show_content(ContentRequest {
             crossfade: None,
+            automatic_crossfade: None,
             playback_rate: 1.0,
             file_path: path,
             is_image,
+            image_effect: None,
             fade_in_ms: 500,
             loop_count: u32::MAX,
             initial_seek_action_ms: None,
@@ -389,9 +391,11 @@ fn write_solid_bmp(path: &Path, rgb: [u8; 3]) -> Result<()> {
 fn show_check_image(output: &OutputEngine, output_id: &str, path: &Path) -> Result<()> {
     output.show_content(ContentRequest {
         crossfade: None,
+        automatic_crossfade: None,
         playback_rate: 1.0,
         file_path: path,
         is_image: true,
+        image_effect: None,
         fade_in_ms: 0,
         loop_count: 0,
         initial_seek_action_ms: None,

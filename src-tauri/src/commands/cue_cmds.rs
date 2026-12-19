@@ -279,12 +279,14 @@ fn catalog_cues(
     cues: &[Box<dyn Cue>],
     patches: &PatchTable,
     loading: &HashSet<Uuid>,
+    inside_number: bool,
 ) -> Vec<WorkspaceCueCatalogEntry> {
     cues.iter()
         .map(|cue| {
             let file_path = cue
                 .media_file_path()
                 .map(|path| path.to_string_lossy().into_owned());
+            let duration = if inside_number { cue.duration() } else { cue.display_duration() };
             WorkspaceCueCatalogEntry {
                 id: cue.id().to_string(),
                 cue_type: cue.cue_type(),
@@ -292,7 +294,7 @@ fn catalog_cues(
                 number: cue.number().map(str::to_string),
                 state: cue.state(),
                 color: cue.color(),
-                duration_ms: cue.duration().map(|duration| {
+                duration_ms: duration.map(|duration| {
                     duration.as_millis().min(u64::MAX as u128) as u64
                 }),
                 group_mode: cue.group_mode(),
@@ -315,7 +317,7 @@ fn catalog_cues(
                 waiting_for_go: cue.waiting_for_go(),
                 children: cue
                     .child_cues()
-                    .map(|children| catalog_cues(children, patches, loading))
+                    .map(|children| catalog_cues(children, patches, loading, inside_number || cue.cue_type() == CueType::Number))
                     .unwrap_or_default(),
             }
         })
@@ -740,6 +742,7 @@ fn summarise(
     target_index: &CueTargetIndex,
     metadata_requests: &mut HashSet<MediaMetadataKey>,
     loading: &HashSet<Uuid>,
+    inside_number: bool,
 ) -> CueSummary {
     let warning_message = check_warning(cue);
     let error_message = cue.runtime_error().map(str::to_string);
@@ -772,6 +775,7 @@ fn summarise(
         .map(|failure| failure.user_message());
     let warning_message = warning_message.or_else(|| probe_error.map(str::to_string));
     let (target_cues, targets_all) = target_display_for_cue(cue, target_index);
+    let duration = if inside_number { cue.duration() } else { cue.display_duration() };
     CueSummary {
         output_patch_name: patches.name_for(cue),
         volume_db: matches!(cue.cue_type(), CueType::Audio | CueType::Video | CueType::Camera)
@@ -796,7 +800,7 @@ fn summarise(
         color: cue.color(),
         pre_wait_ms: cue.pre_wait().as_millis() as u64,
         post_wait_ms: cue.post_wait().as_millis() as u64,
-        duration_ms: cue.duration().map(|d| d.as_millis() as u64),
+        duration_ms: duration.map(|d| d.as_millis() as u64),
         file_path: cue
             .media_file_path()
             .map(|p| p.to_string_lossy().into_owned()),
@@ -832,6 +836,7 @@ fn summarise(
                         target_index,
                         metadata_requests,
                         loading,
+                        inside_number || cue.cue_type() == CueType::Number,
                     )
                 })
                 .collect()
@@ -1108,6 +1113,7 @@ pub fn get_all_cues(
                 &target_index,
                 &mut metadata_requests,
                 &loading,
+                false,
             )
         })
         .collect();
@@ -1156,7 +1162,7 @@ pub fn get_workspace_cue_catalog(
         .map(|list| WorkspaceCueCatalogList {
             id: list.id.to_string(),
             name: list.name.clone(),
-            cues: catalog_cues(&list.cues, &patch_table, &loading),
+            cues: catalog_cues(&list.cues, &patch_table, &loading, false),
         })
         .collect();
     drop(loading);
@@ -1208,6 +1214,7 @@ pub fn get_workspace_snapshot(
                 &target_index,
                 &mut metadata_requests,
                 &loading,
+                false,
             )
         })
         .collect();
@@ -1217,7 +1224,7 @@ pub fn get_workspace_snapshot(
         .map(|list| WorkspaceCueCatalogList {
             id: list.id.to_string(),
             name: list.name.clone(),
-            cues: catalog_cues(&list.cues, &patch_table, &loading),
+            cues: catalog_cues(&list.cues, &patch_table, &loading, false),
         })
         .collect();
     drop(loading);
@@ -1325,8 +1332,9 @@ pub fn get_cues(
         .collect::<Result<_, _>>()?;
     let ws = state.workspace.lock().map_err(|e| e.to_string())?;
     let cue_list = ws.active_cue_list().ok_or("No active cue list")?;
+    let project_dir = ws.file_path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf);
     let loading = state.loading_cues.lock().map_err(|e| e.to_string())?;
-    ids.iter()
+    let mut result: Vec<serde_json::Value> = ids.iter()
         .map(|id| {
             let cue = cue_list
                 .get_recursive(id)
@@ -1340,7 +1348,11 @@ pub fn get_cues(
                     }),
             ))
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    drop(loading);
+    drop(ws);
+    for cue in &mut result { add_media_source_revisions(cue, project_dir.as_deref()); }
+    Ok(result)
 }
 
 fn is_common_bulk_key(key: &str) -> bool {
@@ -1731,6 +1743,13 @@ fn apply_single_in_place_patch(cue: &mut dyn Cue, patch: SingleCueInPlacePatch) 
     }
 }
 
+fn image_effect_only_visual_patch(patch: &SingleCueInPlacePatch) -> bool {
+    patch.visual.as_ref().is_some_and(|visual| {
+        visual.image_effect.is_some() && visual.geometry.is_none()
+            && visual.geometry_by_output.is_none() && visual.layer_style.is_none()
+    })
+}
+
 /// Validate protected and direct-field values before an update can create an
 /// Undo entry. A mixture of direct and cue-specific fields still uses the
 /// legacy serialise/rebuild path, but the direct values are validated here.
@@ -1913,6 +1932,15 @@ fn classify_live_in_place_patch(
                 patch.visual.get_or_insert_with(Default::default).geometry_by_output = Some(overrides);
                 has_live_field = true;
             }
+            "image_effect" if cue_type == CueType::Image => {
+                let effect = serde_json::from_value::<Option<crate::engine::output_engine::ImageEffect>>(value.clone())
+                    .map_err(|_| "image_effect must be a valid effect or null".to_string())?
+                    .unwrap_or_default();
+                effect.validate().map_err(str::to_string)?;
+                patch.visual.get_or_insert_with(Default::default).image_effect = Some(effect);
+                has_live_field = true;
+            }
+            "image_effect" => return Err("image_effect can only be updated on Image cues".to_string()),
             "layer_style"
                 if matches!(cue_type, CueType::Video | CueType::Image | CueType::Camera) =>
             {
@@ -2426,12 +2454,16 @@ pub fn bulk_update_cues(
         } else if let Some(in_place) = update.in_place.take() {
             let audio_patch = in_place.audio.clone();
             let refresh_visual = in_place.visual.is_some();
+            let reapply_live_settings = !image_effect_only_visual_patch(&in_place);
             let cue = cue_list
                 .get_mut_recursive(&update.id)
                 .ok_or("Cue disappeared during bulk update")?;
             apply_single_in_place_patch(cue, in_place);
             if refresh_visual {
                 cue.refresh_live_visual(&runtime_context);
+            }
+            if !reapply_live_settings {
+                continue;
             }
             apply_existing_cue_live_side_effects(
                 cue,
@@ -2660,6 +2692,7 @@ mod bulk_update_tests {
             &CueTargetIndex::default(),
             &mut requests,
             &loading,
+            false,
         );
         let child = summary
             .children
@@ -2702,6 +2735,7 @@ mod bulk_update_tests {
             &CueTargetIndex::default(),
             &mut requests,
             &HashSet::new(),
+            false,
         );
 
         assert_eq!(summary.children.as_ref().unwrap()[0].file_size_bytes, None);
@@ -2736,6 +2770,7 @@ mod bulk_update_tests {
             &CueTargetIndex::default(),
             &mut HashSet::new(),
             &HashSet::new(),
+            false,
         );
 
         assert!(summary.media_file_missing);
@@ -3828,7 +3863,6 @@ pub fn add_cue(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let preferences = state.global_preferences_snapshot()?;
     let registry = state.registry.lock().map_err(|e| e.to_string())?;
     let cue = registry.create(&cue_type).map_err(|e| e.to_string())?;
@@ -3841,6 +3875,7 @@ pub fn add_cue(
 
     let mut cue = cue;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     // Cue colours are operator preferences, not an implicit property of the
     // cue class. Existing/imported cues keep their saved colour; only a newly
     // created cue receives the configured default for its type.
@@ -4301,9 +4336,9 @@ pub fn remove_cue(
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     let id: Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
-    super::undo_cmds::push_current_snapshot(&state)?;
     let context = super::transport_cmds::make_context(&state, 0);
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     {
         let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
         let cue = cue_list
@@ -4328,9 +4363,9 @@ pub fn move_cue(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let id: Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     cue_list
@@ -4354,9 +4389,9 @@ pub fn remove_cues(
     let mut ids = ids;
     ids.sort_unstable();
     ids.dedup();
-    super::undo_cmds::push_current_snapshot(&state)?;
     let context = super::transport_cmds::make_context(&state, 0);
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     // Stop every selected tree while it is still reachable. This covers both
     // top-level groups and selected nested children, including duplicate IDs
     // in one request without relying on the UI to stop them first.
@@ -4388,7 +4423,6 @@ pub fn move_cues(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let ids: Vec<Uuid> = ids
         .iter()
         .map(|s| s.parse::<Uuid>().map_err(|e| e.to_string()))
@@ -4398,6 +4432,7 @@ pub fn move_cues(
         .map(|s| s.parse::<Uuid>().map_err(|e| e.to_string()))
         .transpose()?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     cue_list
@@ -4415,8 +4450,8 @@ pub fn renumber_cues(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     cue_list.renumber_all();
@@ -4442,8 +4477,8 @@ pub fn renumber_selected_cues(
     if parsed.is_empty() {
         return Ok(());
     }
-    super::undo_cmds::push_current_snapshot(&state)?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     cue_list.renumber_selected(&parsed, start, increment);
@@ -4457,8 +4492,8 @@ pub fn clear_cue_numbers(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     cue_list.clear_all_numbers();
@@ -4684,6 +4719,7 @@ pub fn update_cue(
             if let Some(patch) = in_place_patch {
                 let audio_patch = patch.audio.clone();
                 let refresh_visual = patch.visual.is_some();
+                let reapply_live_settings = !image_effect_only_visual_patch(&patch);
                 {
                     let cue_list = ws.active_cue_list().ok_or("No active cue list")?;
                     let snapshot = super::undo_cmds::take_snapshot(cue_list);
@@ -4700,14 +4736,16 @@ pub fn update_cue(
                 if refresh_visual {
                     cue.refresh_live_visual(&runtime_context);
                 }
-                apply_existing_cue_live_side_effects(
-                    cue,
-                    &state,
-                    &patch_channels_by_id,
-                    default_patch_id,
-                    audio_patch.as_ref(),
-                    media_project_dir.as_deref(),
-                );
+                if reapply_live_settings {
+                    apply_existing_cue_live_side_effects(
+                        cue,
+                        &state,
+                        &patch_channels_by_id,
+                        default_patch_id,
+                        audio_patch.as_ref(),
+                        media_project_dir.as_deref(),
+                    );
+                }
             } else {
                 let new_cue = {
                     let cue_list = ws.active_cue_list().ok_or("No active cue list")?;
@@ -4896,6 +4934,7 @@ pub fn set_cue_duration(
         &target_index,
         &mut metadata_requests,
         &loading,
+        false,
     );
 
     let _ = app_handle.emit("workspace-modified", serde_json::json!({}));
@@ -5410,11 +5449,11 @@ pub fn set_audio_file(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let id: Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
 
     let registry = state.registry.lock().map_err(|e| e.to_string())?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let workspace_dir = ws
         .file_path
@@ -6573,11 +6612,11 @@ pub fn set_video_file(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let id: Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
 
     let registry = state.registry.lock().map_err(|e| e.to_string())?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let workspace_dir = ws
         .file_path
@@ -6710,12 +6749,12 @@ pub fn set_image_file(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let id: Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let black_bars_defaults = state.global_preferences_snapshot()?.general.default_black_bars;
 
     let registry = state.registry.lock().map_err(|e| e.to_string())?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let workspace_dir = ws
         .file_path
@@ -6769,11 +6808,11 @@ pub fn set_midi_file(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let id: Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
 
     let registry = state.registry.lock().map_err(|e| e.to_string())?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let workspace_dir = ws
         .file_path
@@ -6953,12 +6992,12 @@ pub fn group_cues(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let ids: Vec<Uuid> = ids
         .iter()
         .map(|s| s.parse::<Uuid>().map_err(|e| e.to_string()))
         .collect::<Result<_, _>>()?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let group_default_color = ws.preferences.general.default_cue_color(&CueType::Group);
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
@@ -6988,7 +7027,6 @@ pub fn add_number_action(
     if !matches!(cue_type, CueType::Audio | CueType::Video | CueType::Image | CueType::Group) {
         return Err("Number actions support Audio, Video, Image, and Group cues".into());
     }
-    super::undo_cmds::push_current_snapshot(&state)?;
     let number_uuid: Uuid = number_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let preferences = state.global_preferences_snapshot()?;
     let registry = state.registry.lock().map_err(|e| e.to_string())?;
@@ -7000,6 +7038,7 @@ pub fn add_number_action(
     let child_id = child.id();
     drop(registry);
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     let number = cue_list.get_mut_recursive(&number_uuid).ok_or("Number not found")?;
@@ -7029,10 +7068,10 @@ pub fn set_number_master(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let number_uuid: Uuid = number_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let child_uuid: Uuid = child_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     let number = cue_list.get_mut_recursive(&number_uuid).ok_or("Number not found")?;
@@ -7053,10 +7092,10 @@ pub fn set_number_action_offset(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let number_uuid: Uuid = number_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let action_uuid: Uuid = action_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     let number = cue_list.get_mut_recursive(&number_uuid).ok_or("Number not found")?;
@@ -7076,11 +7115,11 @@ pub fn remove_number_action(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let number_uuid: Uuid = number_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let action_uuid: Uuid = action_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let context = super::transport_cmds::make_context(&state, 0);
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     let number = cue_list.get_mut_recursive(&number_uuid).ok_or("Number not found")?;
     if number.cue_type() != CueType::Number {
@@ -7106,9 +7145,9 @@ pub fn ungroup(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let id: Uuid = group_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     cue_list.ungroup(&id).map_err(|e| e.to_string())?;
@@ -7124,11 +7163,11 @@ pub fn set_group_mode(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let id: Uuid = group_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let group_mode: GroupMode = serde_json::from_value(serde_json::json!(mode))
         .map_err(|_| format!("Unknown group mode: {mode}"))?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     let cue = cue_list.get_mut_recursive(&id).ok_or("Group cue not found")?;
@@ -7145,9 +7184,9 @@ pub fn set_playlist_loop(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let id: Uuid = group_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     let cue = cue_list.get_mut_recursive(&id).ok_or("Group cue not found")?;
@@ -7165,10 +7204,10 @@ pub fn add_cue_to_group(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let cue_uuid: Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let grp_uuid: Uuid = group_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     let child_type = cue_list
@@ -7207,13 +7246,13 @@ pub fn move_to_top_level(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let cue_uuid: Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let before_uuid: Option<Uuid> = before_id
         .as_deref()
         .map(|s| s.parse::<Uuid>().map_err(|e| e.to_string()))
         .transpose()?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     cue_list
@@ -7231,10 +7270,10 @@ pub fn remove_cue_from_group(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    super::undo_cmds::push_current_snapshot(&state)?;
     let grp_uuid: Uuid = group_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let cue_uuid: Uuid = cue_id.parse().map_err(|e: uuid::Error| e.to_string())?;
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    super::undo_cmds::push_current_snapshot(&state, &ws)?;
     ws.mark_modified();
     let cue_list = ws.active_cue_list_mut().ok_or("No active cue list")?;
     cue_list
@@ -7308,6 +7347,35 @@ mod tests {
     }
 
     #[test]
+    fn catalog_estimates_playlist_overlap_only_outside_number() {
+        use crate::cue::image_cue::ImageCue;
+        use std::collections::HashSet;
+
+        fn playlist() -> GroupCue {
+            let mut playlist = GroupCue::new();
+            playlist.mode = crate::cue::types::GroupMode::Playlist;
+            for name in ["first.png", "second.png"] {
+                let mut image = ImageCue::new();
+                image.file_path = Some(name.into());
+                image.display_duration_ms = Some(9_000);
+                image.crossfade.in_ms = 4_000;
+                image.crossfade.out_ms = 4_000;
+                playlist.children.push(Box::new(image));
+            }
+            playlist
+        }
+
+        let mut number = GroupCue::new_number();
+        number.children.push(Box::new(playlist()));
+        let cues: Vec<Box<dyn Cue>> = vec![Box::new(playlist()), Box::new(number)];
+        let patches = PatchTable { patches: &[], default_id: None };
+        let catalog = catalog_cues(&cues, &patches, &HashSet::new(), false);
+
+        assert_eq!(catalog[0].duration_ms, Some(14_000));
+        assert_eq!(catalog[1].children[0].duration_ms, Some(18_000));
+    }
+
+    #[test]
     fn catalog_includes_media_loading_fields_and_own_screensaver_flag() {
         use std::path::PathBuf;
 
@@ -7324,6 +7392,7 @@ mod tests {
             &cues,
             &PatchTable { patches: &[], default_id: None },
             &loading,
+            false,
         );
 
         assert!(entries[0].background_screensaver);
@@ -7341,6 +7410,7 @@ mod tests {
             &media_cues,
             &PatchTable { patches: &[], default_id: None },
             &loading,
+            false,
         );
         assert!(media_entries[0].media_source_revision.is_none());
         populate_catalog_source_revisions(&mut media_entries, None);
@@ -7845,7 +7915,7 @@ mod tests {
         let loading = std::collections::HashSet::new();
         let catalog: Vec<_> = workspace.cue_lists.iter().map(|list| super::WorkspaceCueCatalogList {
             id: list.id.to_string(), name: list.name.clone(),
-            cues: super::catalog_cues(&list.cues, &patch_table, &loading),
+            cues: super::catalog_cues(&list.cues, &patch_table, &loading, false),
         }).collect();
         assert_eq!(catalog.len(), 3);
         assert_eq!(catalog[2].cues.len(), 0);

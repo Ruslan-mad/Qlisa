@@ -147,6 +147,7 @@ pub fn new_workspace(
 
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
     hard_stop_workspace_timers(&mut ws, state.inner());
+    super::undo_cmds::clear_history(&state)?;
     *ws = new_workspace;
     cue_list_cmds::emit_cue_lists_changed(&app_handle, &ws);
     let outputs = ws.universe_outputs.clone();
@@ -273,6 +274,7 @@ pub(crate) fn install_workspace(
     {
         let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
         hard_stop_workspace_timers(&mut ws, state);
+        super::undo_cmds::clear_history(state)?;
         *ws = loaded;
         // Mirror the (just-loaded) auto-renumber preference onto the cue lists.
         ws.sync_auto_renumber();

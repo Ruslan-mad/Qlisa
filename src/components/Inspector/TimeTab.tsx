@@ -6,7 +6,7 @@ import { useLocale } from "../../i18n";
 import { VideoTrimmer } from "./VideoTrimmer";
 import { ScrubBar } from "./ScrubBar";
 import { DragNumber } from "../common/DragNumber";
-import { LOOP_INFINITE, loopCountAfterInfiniteToggle, loopCountAfterToggle } from "./loopModel";
+import { LoopEditor } from "./LoopEditor";
 
 export function TimeTab({
   cue,
@@ -170,47 +170,11 @@ export function TimeTab({
             </MiniField>
           </Grid2>
 
-          <ToggleRow
-            label="Loop"
-            checked={cue.loop_count > 0}
-            onToggle={(v) => onSave({ loop_count: loopCountAfterToggle(v) })}
-          >
-            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-              {cue.loop_count > 0 && cue.loop_count < LOOP_INFINITE && (
-                <NumberInput
-                  value={cue.loop_count}
-                  step={1}
-                  min={1}
-                  max={LOOP_INFINITE - 1}
-                  width={64}
-                  onCommit={(v) => onSave({ loop_count: Math.max(1, Math.round(v)) })}
-                />
-              )}
-              {cue.loop_count === LOOP_INFINITE && (
-                <span style={{ fontSize: 16, lineHeight: 1 }}>∞</span>
-              )}
-              <button
-                title={cue.loop_count === LOOP_INFINITE ? t("sweepUi.setFiniteLoop") : t("sweepUi.loopInfinitely")}
-                onClick={() =>
-                  onSave({
-                    loop_count: loopCountAfterInfiniteToggle(cue.loop_count),
-                  })
-                }
-                style={{
-                  background: cue.loop_count === LOOP_INFINITE ? "var(--wc-accent)" : "transparent",
-                  border: "1px solid var(--wc-accent)",
-                  borderRadius: 4,
-                  color: cue.loop_count === LOOP_INFINITE ? "var(--wc-accent-fg)" : "var(--wc-accent)",
-                  cursor: "pointer",
-                  fontSize: 13,
-                  padding: "1px 6px",
-                  lineHeight: 1.4,
-                }}
-              >
-                ∞
-              </button>
-            </div>
-          </ToggleRow>
+          <LoopEditor
+            key={cue.id}
+            loopCounts={[cue.loop_count ?? 0]}
+            onChange={(loop_count) => onSave({ loop_count })}
+          />
 
           {isAudio && (
             <Grid2>

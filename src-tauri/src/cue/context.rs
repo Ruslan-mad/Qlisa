@@ -13,6 +13,8 @@ use crate::engine::{
     osc_patch::OscPatch, AudioEngineApi, DmxEngineApi, OutputEngineApi,
 };
 
+use crate::engine::output_engine::AutomaticVisualCrossfade;
+
 /// Events emitted by cues to the Show Engine during execution.
 #[derive(Debug, Clone)]
 pub enum CueEvent {
@@ -74,6 +76,7 @@ pub struct CueContext {
     /// Number run. `None` keeps ordinary cues and Groups ungrouped.
     visual_group_order: Option<u64>,
     pub(crate) visual_crossfade_allowed: bool,
+    automatic_visual_crossfade: Option<(uuid::Uuid, AutomaticVisualCrossfade)>,
     /// Browser cues report actual shared-surface starts for transport
     /// ownership reconciliation, including nested Group children.
     browser_starts: Arc<Mutex<Vec<uuid::Uuid>>>,
@@ -114,6 +117,7 @@ impl CueContext {
             media_project_dir: None,
             visual_group_order: None,
             visual_crossfade_allowed: true,
+            automatic_visual_crossfade: None,
             browser_starts: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -220,6 +224,22 @@ impl CueContext {
         child.visual_crossfade_allowed = false;
         child.visual_group_order = group_order.or(self.visual_group_order);
         child
+    }
+
+    pub(crate) fn with_automatic_visual_crossfade(
+        &self,
+        incoming_id: uuid::Uuid,
+        fade: AutomaticVisualCrossfade,
+    ) -> Self {
+        let mut context = self.clone();
+        context.automatic_visual_crossfade = Some((incoming_id, fade));
+        context
+    }
+
+    pub(crate) fn automatic_visual_crossfade(&self, id: uuid::Uuid) -> Option<AutomaticVisualCrossfade> {
+        self.automatic_visual_crossfade
+            .filter(|(incoming, _)| *incoming == id && self.visual_group_order.is_none())
+            .map(|(_, fade)| fade)
     }
 
     pub fn with_visual_group_order(&self, order: u64) -> Self {

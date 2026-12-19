@@ -1,16 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { confirm, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import type { AudioCueData, NormalizationOptions, NormalizationProfile, VideoCueData } from "../../lib/types";
+import type { NormalizationOptions, NormalizationProfile } from "../../lib/types";
 import { analyzeAudioNormalization, cancelAudioNormalization, exportAudioNormalization } from "../../lib/commands";
 import { useLocale } from "../../i18n";
 import { dialogActionButtonStyle, dialogActionFooterStyle } from "../common/dialogActionStyles";
 import { Section, inputStyle } from "./Field";
-import { disableNormalization, formatPeakTarget, formatPrecise, normalizationBackupPath, normalizationErrorKey, normalizationOptionsAfterChange, normalizationPreviewIssue, normalizationRequestIsCurrent, normalizationResult, parseNormalizationNumber, peakDisplayToDb, peakTargetUnitView, previewNormalizationProfile, profileMatchesSource, runNormalizationTransaction, type PeakDisplayUnit } from "./normalizationModel";
+import { DEFAULT_NORMALIZATION_OPTIONS, disableNormalization, formatPeakTarget, formatPrecise, normalizationBackupPath, normalizationErrorKey, normalizationOptionsAfterChange, normalizationPreviewIssue, normalizationRequestIsCurrent, normalizationResult, normalizationSource, normalizationSourceKey, parseNormalizationNumber, peakDisplayToDb, peakTargetUnitView, previewNormalizationProfile, profileMatchesSource, runNormalizationTransaction, type NormalizationCue, type PeakDisplayUnit } from "./normalizationModel";
 import { NormalizationWaveform } from "./WaveformViewer";
 import "./NormalizationDialog.css";
 
-type Cue = AudioCueData | VideoCueData;
-type Props = { cue: Cue; profile: NormalizationProfile | null; onSave: (patch: { normalization: NormalizationProfile }) => boolean | Promise<boolean>; onSourceExported: () => Promise<void>; onClose: () => void };
+type SingleProps = {
+  cue: NormalizationCue;
+  profile: NormalizationProfile | null;
+  onSave: (patch: { normalization: NormalizationProfile }) => boolean | Promise<boolean>;
+  onSourceExported: () => Promise<void>;
+};
+type BatchProps = {
+  batch: {
+    cues: readonly [NormalizationCue, ...NormalizationCue[]];
+    onApply: (options: NormalizationOptions) => void;
+  };
+};
+type Props = (SingleProps | BatchProps) & { onClose: () => void };
 type PendingCommit = { kind: "apply" | "remove"; beforeProfileKey: string; expected?: NormalizationProfile };
 
 const dialogStyle: React.CSSProperties = {
@@ -21,14 +32,22 @@ const dialogStyle: React.CSSProperties = {
 };
 const buttonStyle: React.CSSProperties = { ...dialogActionButtonStyle, background: "var(--wc-bg-app)", border: "1px solid var(--wc-border-strong)", borderRadius: 4, color: "var(--wc-text)", cursor: "pointer", fontSize: 12 };
 
-export function NormalizationDialog({ cue, profile, onSave, onSourceExported, onClose }: Props) {
+export function NormalizationDialog(props: Props) {
+  const single = "cue" in props ? props : null;
+  const batch = "batch" in props ? props.batch : null;
+  const { onClose } = props;
   const { t } = useLocale();
+  const [previewCueId, setPreviewCueId] = useState(batch?.cues[0].id);
+  const cue = "batch" in props
+    ? props.batch.cues.find((item) => item.id === previewCueId) ?? props.batch.cues[0]
+    : props.cue;
+  const profile = single?.profile ?? null;
   const dialogRef = useRef<HTMLElement>(null);
   const scopeChoiceRef = useRef<HTMLDivElement>(null);
   const requestRef = useRef<{ id: string; generation: number; kind: "analysis" | "export" } | null>(null);
   const generationRef = useRef(0);
-  const source = { media_source_revision: cue.media_source_revision, start_time_ms: cue.start_time_ms, end_time_ms: cue.end_time_ms, rate: cue.rate || 1 };
-  const sourceKey = JSON.stringify([cue.id, cue.file_path, source.media_source_revision ?? "", source.start_time_ms, source.end_time_ms, source.rate]);
+  const source = normalizationSource(cue);
+  const sourceKey = normalizationSourceKey(cue);
   const sourceKeyRef = useRef(sourceKey);
   sourceKeyRef.current = sourceKey;
   const cueIdRef = useRef(cue.id);
@@ -38,13 +57,13 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
   profileKeyRef.current = profileKey;
   const pendingCommitRef = useRef<PendingCommit | null>(null);
   const settingsCueIdRef = useRef(cue.id);
-  const [options, setOptions] = useState<NormalizationOptions>(() => profile ? { mode: profile.mode, target_db: profile.target_db, peak_limit_db: profile.peak_limit_db } : { mode: "peak", target_db: -1, peak_limit_db: -1 });
-  const [targetDraft, setTargetDraft] = useState(() => String(profile?.target_db ?? -1));
-  const [limitDraft, setLimitDraft] = useState(() => String(profile?.peak_limit_db ?? -1));
-  const [peakUnit, setPeakUnit] = useState<PeakDisplayUnit>("db");
-  const canonicalPeakTargetRef = useRef(profile?.target_db ?? -1);
+  const [options, setOptions] = useState(() => normalizationOptionsAfterChange(profile, true) ?? DEFAULT_NORMALIZATION_OPTIONS);
+  const [peakUnit, setPeakUnit] = useState<PeakDisplayUnit>("percent");
+  const [targetDraft, setTargetDraft] = useState(() => options.mode === "peak" ? formatPeakTarget(options.target_db, peakUnit) : formatPrecise(options.target_db));
+  const [limitDraft, setLimitDraft] = useState(() => String(options.peak_limit_db));
+  const canonicalPeakTargetRef = useRef(options.target_db);
   const targetDraftEditedRef = useRef(false);
-  const [candidate, setCandidate] = useState<NormalizationProfile | null>(null);
+  const [candidate, setCandidate] = useState<{ sourceKey: string; profile: NormalizationProfile } | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [applying, setApplying] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -52,6 +71,7 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [exportCancelRequested, setExportCancelRequested] = useState(false);
   const exportOperationRef = useRef<{ id: string; cueId: string } | null>(null);
+  const mountedRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [errorBackupPath, setErrorBackupPath] = useState<string | null>(null);
   const [lastAppliedCandidate, setLastAppliedCandidate] = useState<NormalizationProfile | null>(null);
@@ -75,11 +95,15 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
     return () => previous?.focus();
   }, []);
 
-  useEffect(() => () => {
-    const active = exportOperationRef.current;
-    if (active) void cancelAudioNormalization(active.id).catch(() => undefined);
-    exportOperationRef.current = null;
-    requestRef.current = null;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const active = requestRef.current;
+      requestRef.current = null;
+      exportOperationRef.current = null;
+      if (active) void cancelAudioNormalization(active.id).catch(() => undefined);
+    };
   }, []);
 
   useEffect(() => {
@@ -103,21 +127,21 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
       setLastAppliedCandidate(null);
     }
     invalidateAnalysis();
-    setCandidate(profile?.enabled && profileMatchesSource(profile, source) ? profile : null);
+    setCandidate(profile?.enabled && profileMatchesSource(profile, source) ? { sourceKey, profile } : null);
     setError(commitError);
-    const nextOptions = normalizationOptionsAfterChange(profile, cueChanged);
+    const nextOptions = batch ? null : normalizationOptionsAfterChange(profile, cueChanged);
     if (nextOptions) {
       setOptions(nextOptions);
       canonicalPeakTargetRef.current = nextOptions.target_db;
       targetDraftEditedRef.current = false;
-      const nextTargetDraft = nextOptions.mode === "peak" ? formatPeakTarget(nextOptions.target_db, peakUnit) : formatPrecise(nextOptions.target_db);
+      const nextUnit = cueChanged ? "percent" : peakUnit;
+      setPeakUnit(nextUnit);
+      const nextTargetDraft = nextOptions.mode === "peak" ? formatPeakTarget(nextOptions.target_db, nextUnit) : formatPrecise(nextOptions.target_db);
       setTargetDraft(nextTargetDraft);
       targetDraftRef.current = nextTargetDraft;
       setLimitDraft(String(nextOptions.peak_limit_db));
       limitDraftRef.current = String(nextOptions.peak_limit_db);
     }
-    // Any source/profile update makes an in-flight result stale.
-    return () => invalidateAnalysis();
   }, [sourceKey, profileKey, invalidateAnalysis]);
 
   useEffect(() => { setLastAppliedCandidate(null); }, [sourceKey]);
@@ -203,7 +227,7 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
         isCurrent: () => isRequestCurrent(requestId, generation, requestKey, requestProfileKey),
         save: (result) => {
           if (!profileMatchesSource(result, source)) throw "STALE_SOURCE";
-          setCandidate(result);
+          setCandidate({ sourceKey: requestKey, profile: result });
         },
       });
     } catch (e) {
@@ -217,20 +241,28 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
   };
 
   const requestedPreviewOptions = currentOptions();
-  const previewProfile = candidate && profileMatchesSource(candidate, source) && requestedPreviewOptions
-    ? previewNormalizationProfile(candidate, requestedPreviewOptions) : null;
+  const previewProfile = candidate?.sourceKey === sourceKey && requestedPreviewOptions
+    ? previewNormalizationProfile(candidate.profile, requestedPreviewOptions) : null;
   const candidateIssue = previewProfile && requestedPreviewOptions ? normalizationPreviewIssue(previewProfile, requestedPreviewOptions) : null;
   const effectiveCandidate = candidateIssue ? null : previewProfile;
 
   const apply = async () => {
-    if (!effectiveCandidate) return;
+    if (batch) {
+      const requestedOptions = currentOptions();
+      if (!requestedOptions) { setError("normalization.errors.INVALID_SETTINGS"); return; }
+      invalidateAnalysis();
+      batch.onApply(requestedOptions);
+      onClose();
+      return;
+    }
+    if (!single || !effectiveCandidate) return;
     invalidateAnalysis();
     setApplying(true);
     setError(null);
     const pending: PendingCommit = { kind: "apply", beforeProfileKey: profileKey, expected: effectiveCandidate };
     pendingCommitRef.current = pending;
     try {
-      const saved = await onSave({ normalization: effectiveCandidate });
+      const saved = await single.onSave({ normalization: effectiveCandidate });
       if (!saved) throw "SAVE_FAILED";
     } catch (e) {
       pendingCommitRef.current = null;
@@ -241,14 +273,14 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
   };
 
   const remove = async () => {
-    if (!profile?.enabled) return;
+    if (!single || !profile?.enabled) return;
     invalidateAnalysis();
     setApplying(true);
     setError(null);
     const pending: PendingCommit = { kind: "remove", beforeProfileKey: profileKey };
     pendingCommitRef.current = pending;
     try {
-      const saved = await onSave({ normalization: disableNormalization(profile) });
+      const saved = await single.onSave({ normalization: disableNormalization(profile) });
       if (!saved) throw "SAVE_FAILED";
     } catch (e) {
       pendingCommitRef.current = null;
@@ -258,11 +290,11 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
     }
   };
 
-  const hasTrim = cue.start_time_ms !== null || cue.end_time_ms !== null;
+  const hasTrim = source.start_time_ms !== null || source.end_time_ms !== null;
   const exportFile = async (scope: "whole" | "trimmed", saveAs: boolean) => {
     const requestedOptions = currentOptions();
     if (!requestedOptions) { setError("normalization.errors.INVALID_SETTINGS"); return; }
-    if (!cue.file_path || exporting || applying || analyzing) return;
+    if (!single || !cue.file_path || exporting || applying || analyzing) return;
     const initiatedCueId = cue.id;
     const initiatedSourceKey = sourceKey;
     setScopeChoice(null);
@@ -295,7 +327,7 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
       setError("normalization.errors.OUTPUT_FAILED");
       return;
     }
-    if (sourceKeyRef.current !== initiatedSourceKey || cueIdRef.current !== initiatedCueId) return;
+    if (!mountedRef.current || sourceKeyRef.current !== initiatedSourceKey || cueIdRef.current !== initiatedCueId) return;
 
     invalidateAnalysis();
     const generation = generationRef.current;
@@ -309,7 +341,7 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
       const gainText = `${result.gainDb >= 0 ? "+" : ""}${result.gainDb.toFixed(1)}`;
       setExportStatus(`${t("normalization.exportWritten", { path: result.outputPath, gain: gainText })}${result.limited ? ` · ${t("normalization.exportLimited")}` : ""}`);
       if (result.replacedSource) {
-        try { await onSourceExported(); }
+        try { await single.onSourceExported(); }
         catch { setError("normalization.errors.REFRESH_FAILED"); }
       }
     } catch (e) {
@@ -370,11 +402,12 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
           <select value={options.mode} disabled={analyzing || applying || exporting} onChange={(e) => {
             const mode = e.target.value as NormalizationOptions["mode"];
             invalidateAnalysis(); setError(null);
-            const defaultTarget = mode === "peak" ? -1 : -18;
+            const defaultTarget = mode === "peak" ? DEFAULT_NORMALIZATION_OPTIONS.target_db : -18;
+            if (mode === "peak") setPeakUnit("percent");
             setOptions({ ...options, mode, target_db: defaultTarget });
             canonicalPeakTargetRef.current = defaultTarget;
             targetDraftEditedRef.current = false;
-            const defaultDraft = mode === "peak" ? formatPeakTarget(defaultTarget, peakUnit) : String(defaultTarget);
+            const defaultDraft = mode === "peak" ? formatPeakTarget(defaultTarget, "percent") : String(defaultTarget);
             setTargetDraft(defaultDraft);
             targetDraftRef.current = defaultDraft;
             setLimitDraft(String(options.peak_limit_db));
@@ -384,6 +417,16 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
           </select>
           <span style={{ fontSize: 11, color: "var(--wc-text-secondary)" }}>{t("normalization.channelsLinked")}</span>
         </div>
+        {batch && <label style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 12 }}>
+          {t("normalization.previewCue")}
+          <select value={cue.id} onChange={(e) => {
+            invalidateAnalysis();
+            setCandidate(null);
+            setPreviewCueId(e.target.value);
+          }} style={{ ...inputStyle, maxWidth: "100%" }}>
+            {batch.cues.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select>
+        </label>}
         <div className="normalization-wave-panel">
           <div className="normalization-wave-toolbar">
             <strong>{t("normalization.waveformTitle")}</strong>
@@ -392,8 +435,8 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
               <span className={effectiveCandidate ? "" : "normalization-wave-legend-inactive"}><i className="normalization-wave-after" />{t("normalization.after")}</span>
             </div>
           </div>
-          <NormalizationWaveform cue={cue} previewGainDb={effectiveCandidate?.gain_db ?? null} title={t("normalization.waveformTitle")} />
-          <div className="normalization-wave-hint">{t("normalization.trimWaveformHint")}</div>
+          <NormalizationWaveform key={cue.id} cue={cue} previewGainDb={effectiveCandidate?.gain_db ?? null} title={t("normalization.waveformTitle")} />
+          <div className="normalization-wave-hint">{t(batch ? "normalization.waveformHint" : "normalization.trimWaveformHint")}</div>
         </div>
         {profile?.enabled && !profileCurrent && <div role="status" style={{ fontSize: 12, color: "#fbbf24" }}>{t("normalization.staleProfile")}</div>}
         {profile && !profile.enabled && <div role="status" style={{ fontSize: 12, color: "var(--wc-text-secondary)" }}>{t("normalization.disabled")}</div>}
@@ -413,7 +456,7 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
           <div className="normalization-method-hint">{t(options.mode === "peak" ? "normalization.peakHint" : "normalization.lufsHint")}</div>
         </div>
         {effectiveCandidate && <NormalizationResultSummary candidate={effectiveCandidate} t={t} />}
-        <div className="normalization-file-hint">{t("normalization.fileOnlyHint")}</div>
+        {single && <div className="normalization-file-hint">{t("normalization.fileOnlyHint")}</div>}
         {exporting && <div role="status" className="normalization-export-progress">{exportCancelRequested ? t("normalization.exportCancelling") : <><progress aria-label={t("normalization.exporting")} />{t("normalization.exporting")}</>} {!exportCancelRequested && <button type="button" onClick={cancelExport} className="normalization-action" style={buttonStyle}>{t("normalization.cancel")}</button>}</div>}
         {exportStatus && <div role="status" style={{ fontSize: 12, color: "var(--wc-accent)", overflowWrap: "anywhere" }}>{exportStatus}</div>}
         {candidateIssue && <div role="alert" style={{ color: "#fbbf24", fontSize: 12 }}>{t(normalizationErrorKey(candidateIssue))}</div>}
@@ -430,18 +473,18 @@ export function NormalizationDialog({ cue, profile, onSave, onSourceExported, on
         </div>}
         {error && <div role="alert" style={{ color: "#f87171", fontSize: 12, overflowWrap: "anywhere" }}>{t(error, errorBackupPath ? { path: errorBackupPath } : undefined)}</div>}
       </div>
-      <footer className="normalization-dialog-footer" style={{ ...dialogActionFooterStyle, flex: "0 0 auto", marginTop: 12, alignItems: "center", justifyContent: "space-between" }}>
-        <div className="normalization-footer-file">
+      <footer className="normalization-dialog-footer" style={{ ...dialogActionFooterStyle, flex: "0 0 auto", marginTop: 12, alignItems: "center", justifyContent: batch ? "flex-end" : "space-between" }}>
+        {single && <div className="normalization-footer-file">
           <div className="normalization-footer-actions">
             <button type="button" disabled={analyzing || applying || exporting || !cue.file_path || !requestedPreviewOptions} onClick={() => beginFileSave(false)} className="normalization-action" style={buttonStyle}>{t("normalization.saveFile")}</button>
             <button type="button" disabled={analyzing || applying || exporting || !cue.file_path || !requestedPreviewOptions} onClick={() => beginFileSave(true)} className="normalization-action" style={buttonStyle}>{t("normalization.saveFileAs")}</button>
           </div>
-        </div>
+        </div>}
         <div className="normalization-footer-apply">
           {profile?.enabled && <button type="button" disabled={analyzing || applying || exporting} onClick={() => void remove()} className="normalization-action" style={buttonStyle}>{t("normalization.remove")}</button>}
           <button type="button" disabled={analyzing || applying || exporting || !cue.file_path} onClick={() => void calculate()} className="normalization-action" style={buttonStyle}>{analyzing ? t("normalization.analyzing") : t("normalization.calculate")}</button>
           {analyzing && <button type="button" onClick={invalidateAnalysis} className="normalization-action" style={buttonStyle}>{t("normalization.cancel")}</button>}
-          <button type="button" disabled={applying || exporting || !effectiveCandidate || applied} onClick={() => void apply()} className="normalization-action" style={{ ...buttonStyle, background: "var(--wc-accent)", color: "var(--wc-accent-fg)" }}>{applying ? t("normalization.applying") : t("normalization.applyResult")}</button>
+          <button type="button" disabled={applying || exporting || (batch ? !requestedPreviewOptions : !effectiveCandidate || applied)} onClick={() => void apply()} className="normalization-action" style={{ ...buttonStyle, background: "var(--wc-accent)", color: "var(--wc-accent-fg)" }}>{t(applying ? "normalization.applying" : batch ? "normalization.applyAll" : "normalization.applyResult")}</button>
         </div>
       </footer>
     </section>

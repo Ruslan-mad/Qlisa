@@ -457,6 +457,22 @@ impl Workspace {
     // Persistence
     // -----------------------------------------------------------------------
 
+    fn project_preferences_json(&self) -> Result<serde_json::Value> {
+        let mut preferences = serde_json::to_value(&self.preferences)
+            .context("Failed to serialize project preferences")?;
+        Self::remove_global_selection_highlight(&mut preferences);
+        Ok(preferences)
+    }
+
+    fn remove_global_selection_highlight(preferences: &mut serde_json::Value) {
+        if let Some(display) = preferences
+            .get_mut("display")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            display.remove("cue_selection_highlight");
+        }
+    }
+
     /// Serialise the workspace to a JSON string, with file paths made relative
     /// to `save_path` so the project file is portable.
     fn to_json(&self, save_path: &Path) -> Result<String> {
@@ -492,7 +508,7 @@ impl Workspace {
             "universe_outputs": self.universe_outputs,
             "fixtures": self.fixtures,
             "fixture_groups": self.fixture_groups,
-            "preferences": self.preferences,
+            "preferences": self.project_preferences_json()?,
             "cue_lists": cue_lists_json,
             "active_cue_list_id": self.active_cue_list_id,
         });
@@ -523,7 +539,7 @@ impl Workspace {
             "universe_outputs": self.universe_outputs,
             "fixtures": self.fixtures,
             "fixture_groups": self.fixture_groups,
-            "preferences": self.preferences,
+            "preferences": self.project_preferences_json()?,
             "cue_lists": cue_lists_json,
             "active_cue_list_id": self.active_cue_list_id,
         });
@@ -698,7 +714,7 @@ impl Workspace {
             "universe_outputs": self.universe_outputs,
             "fixtures": self.fixtures,
             "fixture_groups": self.fixture_groups,
-            "preferences": self.preferences,
+            "preferences": self.project_preferences_json()?,
             "cue_lists": cue_lists_json,
             "active_cue_list_id": self.active_cue_list_id,
         });
@@ -792,7 +808,11 @@ impl Workspace {
 
         let mut preferences: AppPreferences = doc
             .get("preferences")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .cloned()
+            .and_then(|mut value| {
+                Self::remove_global_selection_highlight(&mut value);
+                serde_json::from_value(value).ok()
+            })
             .unwrap_or_default();
         // Keep old output_screen/output_transform readable while materialising
         // the stable named default destination for the multi-output runtime.
@@ -867,6 +887,29 @@ mod tests {
     use crate::engine::device_manager::OutputPatchKind;
     use crate::engine::network_io::{NdiQuality, SrtMode};
     use crate::preferences::{OutputDestination, OutputSinkKind};
+
+    #[test]
+    fn workspace_keeps_cue_selection_highlight_global() {
+        let mut workspace = Workspace::new("Selection highlight");
+        workspace.preferences.display.cue_selection_highlight.border_width_px = 4;
+        workspace.preferences.display.theme = "navy".into();
+        let path = Path::new("selection.qlisa");
+        let documents = [
+            workspace.to_json(path).unwrap(),
+            workspace.to_recovery_json().unwrap(),
+            workspace.to_json_collected(path, &HashMap::new()).unwrap(),
+        ];
+        let registry = CueRegistry::new();
+        for document in documents {
+            let mut document: serde_json::Value = serde_json::from_str(&document).unwrap();
+            let display = &mut document["preferences"]["display"];
+            assert!(display.get("cue_selection_highlight").is_none());
+            display["cue_selection_highlight"] = serde_json::json!({ "border_width_px": 3 });
+            let restored = Workspace::from_json_str(&document.to_string(), None, &registry).unwrap();
+            assert_eq!(restored.preferences.display.cue_selection_highlight, Default::default());
+            assert_eq!(restored.preferences.display.theme, "navy");
+        }
+    }
 
     fn test_dir(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("qlisa-{label}-{}", Uuid::new_v4()));

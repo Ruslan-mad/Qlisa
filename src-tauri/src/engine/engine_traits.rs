@@ -337,6 +337,26 @@ pub trait OutputEngineApi: Send + Sync {
             ..req
         }, output_ids)
     }
+    fn can_automatically_crossfade(
+        &self,
+        _outgoing: VoiceId,
+        _route: super::output_engine::VisualCrossfadeRoute<'_>,
+        _needs_slot: bool,
+    ) -> bool { false }
+
+    fn is_automatic_crossfade_outgoing(&self, _voice: VoiceId) -> bool { false }
+
+    fn is_waiting_for_crossfade_reveal(&self, _voice: VoiceId) -> bool { false }
+
+    fn crossfade_preloaded(
+        &self,
+        _incoming: VoiceId,
+        _fade: super::output_engine::AutomaticVisualCrossfade,
+        _style: super::output_engine::LayerStyle,
+    ) -> bool { false }
+
+    fn crossfade_video_position(&self, _voice: VoiceId) -> Option<u64> { None }
+
     /// Show a live, receiver-owned BGRA mailbox. Test doubles may leave this
     /// unsupported; production OutputEngine uploads the latest frame on its
     /// render thread.
@@ -443,6 +463,8 @@ pub trait OutputEngineApi: Send + Sync {
     fn pause_voice(&self, voice_id: VoiceId) -> Result<()>;
     fn resume_voice(&self, voice_id: VoiceId) -> Result<()>;
     fn seek_voice_ms(&self, voice_id: VoiceId, position_ms: u64);
+    fn set_image_effect(&self, _voice_id: VoiceId, _effect: &super::output_engine::ImageEffect) {}
+    fn seek_image_effect(&self, _voice_id: VoiceId, _position_ms: u64) {}
     /// Seek a Video Cue in action-time coordinates. The output slot converts
     /// that position through its trim and loop settings after mpv reports the
     /// source duration, so a seek issued immediately after GO remains correct.
@@ -571,6 +593,31 @@ impl OutputEngineApi for OutputEngine {
     fn show_content(&self, req: ContentRequest<'_>) -> Result<VoiceId> {
         OutputEngine::show_content(self, req)
     }
+    fn can_automatically_crossfade(
+        &self,
+        outgoing: VoiceId,
+        route: super::output_engine::VisualCrossfadeRoute<'_>,
+        needs_slot: bool,
+    ) -> bool {
+        OutputEngine::can_automatically_crossfade(self, outgoing, route, needs_slot)
+    }
+    fn is_automatic_crossfade_outgoing(&self, voice: VoiceId) -> bool {
+        OutputEngine::is_automatic_crossfade_outgoing(self, voice)
+    }
+    fn is_waiting_for_crossfade_reveal(&self, voice: VoiceId) -> bool {
+        OutputEngine::is_waiting_for_crossfade_reveal(self, voice)
+    }
+    fn crossfade_preloaded(
+        &self,
+        incoming: VoiceId,
+        fade: super::output_engine::AutomaticVisualCrossfade,
+        style: super::output_engine::LayerStyle,
+    ) -> bool {
+        OutputEngine::crossfade_preloaded(self, incoming, fade, style)
+    }
+    fn crossfade_video_position(&self, voice: VoiceId) -> Option<u64> {
+        self.voice_position_ms(voice)
+    }
     fn show_content_multi(
         &self,
         req: ContentRequest<'_>,
@@ -688,6 +735,12 @@ impl OutputEngineApi for OutputEngine {
     }
     fn seek_voice_ms(&self, voice_id: VoiceId, position_ms: u64) {
         OutputEngine::seek_voice_ms(self, voice_id, position_ms)
+    }
+    fn set_image_effect(&self, voice_id: VoiceId, effect: &super::output_engine::ImageEffect) {
+        OutputEngine::set_image_effect(self, voice_id, effect);
+    }
+    fn seek_image_effect(&self, voice_id: VoiceId, position_ms: u64) {
+        OutputEngine::seek_image_effect(self, voice_id, position_ms);
     }
     fn seek_voice_action_ms(&self, voice_id: VoiceId, position_ms: u64) {
         OutputEngine::seek_voice_action_ms(self, voice_id, position_ms)

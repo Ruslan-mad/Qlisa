@@ -174,10 +174,14 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
       });
     // reloadToken: the clip editor dock saved this cue — re-fetch it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedCue?.id, selectedCue?.cue_type, selectedCue?.number_master_id, selectedCue?.state, selectedCueIds.length, reloadToken]);
+  }, [selectedCue?.id, selectedCue?.cue_type, selectedCue?.number_master_id, selectedCue?.state, selectedCue?.media_source_revision, selectedCue?.playback_rate, selectedCueIds.length, reloadToken]);
 
+  const normalizationChanged = async () => {
+    onCueSaved?.();
+    await onRefresh();
+  };
   if (selectedCueIds.length > 1) {
-    return <MultiCueInspector cueIds={selectedCueIds} reloadToken={reloadToken} />;
+    return <MultiCueInspector cueIds={selectedCueIds} reloadToken={reloadToken} onNormalizationChanged={normalizationChanged} />;
   }
 
   if (!selectedCue || !cueData) {
@@ -208,8 +212,12 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
 
   const refreshExportedSource = async () => {
     const targetCueId = cueData.id;
-    const refreshed = await getCue(targetCueId);
     if (currentSelectedCueId.current !== targetCueId) return;
+    const generation = cueLoadGeneration.current;
+    const saveGeneration = singleSaveGeneration.current;
+    const refreshed = await getCue(targetCueId);
+    if (currentSelectedCueId.current !== targetCueId || cueLoadGeneration.current !== generation
+      || singleSaveGeneration.current !== saveGeneration) return;
     setCueData({ ...refreshed, cue_type: type } as CueData);
   };
 
@@ -411,7 +419,7 @@ export function InspectorPanel({ selectedCue, selectedCueIds, onRefresh, onOpenE
           />
         )}
         {activeTab === "levels" && (isAudio || isVideo || isCamera) && (
-          <LevelsTab cue={cueData as AudioCueData | VideoCueData | CameraCueData} isAudio={isAudio || isCamera} onSave={save} onSaveNormalization={save} onSourceExported={refreshExportedSource} />
+          <LevelsTab cue={cueData as AudioCueData | VideoCueData | CameraCueData} isAudio={isAudio || isCamera} onSave={save} onSaveNormalization={save} onSourceExported={refreshExportedSource} onNormalizationChanged={async () => { await normalizationChanged(); await refreshExportedSource(); }} />
         )}
         {activeTab === "fade" && (isAudio || isVideo || isImage || isCamera || type === "number") && (
           <FadeTab cue={cueData as AudioCueData | VideoCueData | ImageCueData | CameraCueData | NumberCueData} onSave={save} />

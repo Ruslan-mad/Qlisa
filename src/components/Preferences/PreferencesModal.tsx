@@ -9,6 +9,7 @@ import { machineAudioConfigsEqual } from "../../lib/types";
 import type { AppPreferences, AudioPreferences, AudioRuntimeStatus, CueColor, CueColorStyle, CueType, DeviceInfo, DisplayPreferences, GeneralPreferences, MachineAudioConfig, NetworkIoStatus, NetworkOutputRuntimeStatus, OscReceiveConfig, ScreenInfo, TimerPosition, OutputDestination, GpuAdapterSnapshot, StatusBarMetricId, StatusBarPreferences } from "../../lib/types";
 import { cloneNetworkOutputSettings, cloneOutputTransform, createOutputId, DEFAULT_DISPLAY_PREFS, DEFAULT_MACHINE_AUDIO_CONFIG, findDuplicateDisplayMonitor, normalizeOutputDestinations, validateOutputDestinations } from "../../lib/types";
 import { CurveSelect } from "../common/CurveSelect";
+import { CueSelectionOutline } from "../CueList/CueSelectionOutline";
 import { Select } from "../common/Select";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { normalizeClipEditorVisibility } from "../../lib/clipEditorPrefs";
@@ -1343,15 +1344,54 @@ const CUE_COLOR_STYLES: { value: CueColorStyle }[] = [
 ];
 const EMPTY_GPU_ADAPTERS: GpuAdapterSnapshot[] = [];
 
+function SelectionColorInput({
+  label, color, onChange, presets, disabled,
+}: {
+  label: string;
+  color: string;
+  onChange: (color: string) => void;
+  presets: Array<{ color: string; label: string }>;
+  disabled?: boolean;
+}) {
+  return (
+    <>
+      <input
+        type="color"
+        aria-label={label}
+        value={color}
+        disabled={disabled}
+        onChange={(event) => onChange(event.currentTarget.value)}
+        style={{ width: 36, height: 26, padding: 2, background: "var(--wc-bg-surface)", border: "1px solid var(--wc-border-strong)", borderRadius: 4 }}
+      />
+      {presets.map((preset) => (
+        <button
+          key={preset.color}
+          type="button"
+          disabled={disabled}
+          aria-pressed={preset.color === color.toLowerCase()}
+          onClick={() => onChange(preset.color)}
+          style={{ ...selectStyle, width: "auto", opacity: disabled ? 0.5 : 1, whiteSpace: "nowrap" }}
+        >
+          {preset.label}
+        </button>
+      ))}
+    </>
+  );
+}
+
 function PersonalizationContent({
   theme, onThemeChange, statusBar, onStatusBarChange,
 }: {
-  theme: Pick<DisplayPreferences, "theme" | "cue_color_style">;
-  onThemeChange: (t: Pick<DisplayPreferences, "theme" | "cue_color_style">) => void;
+  theme: typeof DEFAULT_DISPLAY_PREFS;
+  onThemeChange: (prefs: typeof DEFAULT_DISPLAY_PREFS) => void;
   statusBar: StatusBarPreferences;
   onStatusBarChange: (prefs: StatusBarPreferences) => void;
 }) {
   const { locale, setLocale, t } = useLocale();
+  const selection = theme.cue_selection_highlight;
+  const setSelection = (patch: Partial<typeof selection>) => {
+    onThemeChange({ ...theme, cue_selection_highlight: { ...selection, ...patch } });
+  };
   const adapters = useStatusBarStore((state) => state.system?.gpuAdapters ?? EMPTY_GPU_ADAPTERS);
   useEffect(() => {
     return acquireStatusBarPolling({ system: true, runtime: false });
@@ -1395,6 +1435,52 @@ function PersonalizationContent({
               <option key={value} value={value}>{t(value === "stripe" ? "personalizationUi.stripe" : "personalizationUi.fullRow")}</option>
             ))}
           </Select>
+        </Row>
+        <Row label={t("personalizationUi.selectionBorderColor")}>
+          <SelectionColorInput
+            label={t("personalizationUi.selectionBorderColor")}
+            color={selection.border_color}
+            presets={[
+              { color: "#ffffff", label: t("preferencesUi.white") },
+              { color: "#2fe6e7", label: t("personalizationUi.selectionTurquoise") },
+            ]}
+            onChange={(border_color) => setSelection({ border_color })}
+          />
+        </Row>
+        <Row label={t("personalizationUi.selectionBorderWidth")}>
+          <Select
+            aria-label={t("personalizationUi.selectionBorderWidth")}
+            style={selectStyle}
+            value={selection.border_width_px}
+            onChange={(event) => setSelection({ border_width_px: Number(event.target.value) })}
+          >
+            {[1, 2, 3, 4].map((width) => (
+              <option key={width} value={width}>{t("personalizationUi.selectionBorderPixels", { count: width })}</option>
+            ))}
+          </Select>
+        </Row>
+        <Row label={t("personalizationUi.selectionEnds")}>
+          <input
+            type="checkbox"
+            aria-label={t("personalizationUi.selectionEnds")}
+            checked={selection.ends_enabled}
+            onChange={(event) => setSelection({ ends_enabled: event.currentTarget.checked })}
+          />
+        </Row>
+        <Row label={t("personalizationUi.selectionEndsColor")}>
+          <SelectionColorInput
+            label={t("personalizationUi.selectionEndsColor")}
+            color={selection.ends_color}
+            disabled={!selection.ends_enabled}
+            presets={[{ color: "#ffbd47", label: t("personalizationUi.selectionAmber") }]}
+            onChange={(ends_color) => setSelection({ ends_color })}
+          />
+        </Row>
+        <Row label="">
+          <div style={{ position: "relative", background: "#245250", color: "#e8f3ff", fontSize: 12, padding: "5px 16px", minWidth: 140 }}>
+            {t("personalizationUi.selectionPreview")}
+            <CueSelectionOutline settings={selection} />
+          </div>
         </Row>
       </Section>
 

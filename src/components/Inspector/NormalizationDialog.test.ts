@@ -5,6 +5,7 @@ import type { AudioCueData, CameraCueData, NormalizationProfile, VideoCueData } 
 import { setLocale, t } from "../../i18n";
 import { LevelsTab } from "./LevelsTab";
 import { NormalizationDialog, NormalizationResultSummary } from "./NormalizationDialog";
+import { NormalizationSplitButton } from "./NormalizationSplitButton";
 
 const profile: NormalizationProfile = {
   enabled: true, mode: "lufs", target_db: -18, peak_limit_db: -1, gain_db: 5,
@@ -27,7 +28,7 @@ function baseCue(type: "audio" | "video" | "camera", normalization?: Normalizati
 }
 
 function renderLevels(cue: AudioCueData | VideoCueData | CameraCueData, isAudio = false) {
-  return renderToStaticMarkup(createElement(LevelsTab, { cue, isAudio, onSave: vi.fn(), onSaveNormalization: vi.fn(async () => true), onSourceExported: vi.fn(async () => undefined) }));
+  return renderToStaticMarkup(createElement(LevelsTab, { cue, isAudio, onSave: vi.fn(), onSaveNormalization: vi.fn(async () => true), onSourceExported: vi.fn(async () => undefined), onNormalizationChanged: vi.fn() }));
 }
 
 afterEach(() => setLocale("en"));
@@ -38,10 +39,26 @@ describe("normalization inspector and dialog", () => {
     const audio = renderLevels(baseCue("audio") as unknown as AudioCueData);
     const video = renderLevels(baseCue("video") as unknown as VideoCueData);
     const camera = renderLevels(baseCue("camera") as unknown as CameraCueData, true);
-    expect(audio.match(/Normalization…/g)).toHaveLength(1);
-    expect(video.match(/Normalization…/g)).toHaveLength(1);
+    expect(audio.match(/aria-label="Normalization…"/g)).toHaveLength(1);
+    expect(video.match(/aria-label="Normalization…"/g)).toHaveLength(1);
     expect(camera).not.toContain("Normalization…");
     expect(audio).not.toContain("Calculate</button>");
+    expect(audio).toContain(">Off</button>");
+    expect(video).toContain(">Off</button>");
+    expect(camera).not.toContain(">Off</button>");
+  });
+
+  it.each([
+    ["en", "Off", "Turn normalization on. Restore current settings or normalize the peak to 99%.", "Normalization…"],
+    ["ru", "Выключена", "Включить нормализацию. Восстановить актуальные настройки или нормализовать пик до 99%.", "Нормализация…"],
+  ] as const)("labels the shared normalization controls in %s", (locale, action, hint, settings) => {
+    setLocale(locale);
+    const html = renderToStaticMarkup(createElement(NormalizationSplitButton, {
+      cues: [baseCue("audio") as unknown as AudioCueData], onChanged: vi.fn(), onOpenSettings: vi.fn(),
+    }));
+    expect(html).toContain(`title="${hint}"`);
+    expect(html).toContain(`>${action}</button>`);
+    expect(html).toContain(`aria-label="${settings}"`);
   });
 
   it("shows active status only when the stored profile matches current source and trim", () => {
@@ -49,9 +66,11 @@ describe("normalization inspector and dialog", () => {
     const active = renderLevels(baseCue("audio", profile) as unknown as AudioCueData);
     const stale = renderLevels(baseCue("audio", { ...profile, end_time_ms: 800 }) as unknown as AudioCueData);
     const disabled = renderLevels(baseCue("audio", { ...profile, enabled: false }) as unknown as AudioCueData);
+    expect(active).toContain(">On</button>");
     expect(active).toContain("Active: Loudness (LUFS), +5.0 dB");
     expect(stale).toContain("File or trim changed — calculate again.");
     expect(stale).not.toContain("+5.0 dB");
+    expect(disabled).toContain(">Off</button>");
     expect(disabled).toContain("Normalization is off");
     expect(disabled).not.toContain("+5.0 dB");
   });
@@ -84,7 +103,8 @@ describe("normalization inspector and dialog", () => {
     expect(peak).toContain("Normalize to");
     expect(peak).toContain('aria-label="Peak target unit"');
     expect(peak).toContain('value="db"');
-    expect(peak).toContain('value="percent"');
+    expect(peak).toContain('checked="" value="percent"');
+    expect(peak).toContain('value="89.125"');
   });
 
   it("shows only the original waveform until a candidate exists", () => {
@@ -93,9 +113,29 @@ describe("normalization inspector and dialog", () => {
     const html = renderToStaticMarkup(createElement(NormalizationDialog, {
       cue, profile: null, onSave: vi.fn(), onSourceExported: vi.fn(async () => undefined), onClose: vi.fn(),
     }));
+    expect(html).toContain('value="99"');
+    expect(html).toContain('checked="" value="percent"');
     expect(html).toContain("normalization-wave-legend-inactive");
     expect(html).toContain("normalization-footer-file");
     expect(html).toContain("normalization-footer-apply");
+  });
+
+  it("offers a cue waveform preview and applies batch settings without analysis or file export", () => {
+    setLocale("en");
+    const audio = { ...baseCue("audio", profile), name: "First cue" } as unknown as AudioCueData;
+    const video = { ...baseCue("video"), name: "Second cue" } as unknown as VideoCueData;
+    const html = renderToStaticMarkup(createElement(NormalizationDialog, {
+      batch: { cues: [audio, video], onApply: vi.fn() }, onClose: vi.fn(),
+    }));
+    expect(html).toContain("Cue waveform preview");
+    expect(html).toContain('<option value="audio-1" selected="">First cue</option>');
+    expect(html).toContain('<option value="video-1">Second cue</option>');
+    expect(html).toContain('value="99"');
+    expect(html).toContain("Calculate</button>");
+    expect(html).toMatch(/<button(?![^>]* disabled)[^>]*>Apply to all<\/button>/);
+    expect(html).not.toContain("normalization-footer-file");
+    expect(html).not.toContain("Only normalization is written to the file");
+    expect(html).not.toContain("Remove normalization");
   });
 
   it("shows measured and resulting levels with distinct units", () => {

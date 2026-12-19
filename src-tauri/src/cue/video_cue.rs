@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::cue::gain_envelope::GainEnvelope;
 use crate::cue::normalization::NormalizationProfile;
 
-use crate::engine::output_engine::{ContentRequest, LayerStyle, SurfaceId, VideoGeometry, VisualCrossfade, VoiceId};
+use crate::engine::output_engine::{ContentRequest, LayerStyle, SurfaceId, VideoGeometry, VisualCrossfade, VisualCrossfadeRoute, VoiceId};
 use crate::engine::ring_command::FadeCurve as EngineFadeCurve;
 use crate::engine::voice::{FadeDirection, FadeState, Voice};
 
@@ -324,12 +324,10 @@ impl VideoCue {
                 .map(|f| f.duration_ms)
                 .unwrap_or(0);
             if let Some(remaining_ms) = eof_fade_remaining_ms(action_elapsed, total, fade_ms) {
-                // Fire exactly once per play, whether or not the engine accepted
-                // it (a `false` return means another cue took over the output).
-                self.eof_fade_started = true;
-                context
-                    .output_engine
-                    .begin_eof_fade_out(voice_id, remaining_ms);
+                if !context.output_engine.is_automatic_crossfade_outgoing(voice_id) {
+                    self.eof_fade_started = true;
+                    context.output_engine.begin_eof_fade_out(voice_id, remaining_ms);
+                }
             }
         }
 
@@ -346,9 +344,7 @@ impl VideoCue {
             };
             self.eof_audio_fade_started = true;
             if let Some(audio_voice) = context.output_engine.video_audio_voice(voice_id) {
-                let _ = context
-                    .audio_engine
-                    .stop_voice(audio_voice, remaining_ms, curve);
+                let _ = context.audio_engine.stop_voice(audio_voice, remaining_ms, curve);
             }
         }
     }
@@ -607,11 +603,13 @@ impl VideoCue {
         let voice_id = match context.output_engine.show_content_multi_with_geometry(ContentRequest {
             file_path: &path,
             is_image: false,
+            image_effect: None,
             playback_rate: self.effective_rate(),
             fade_in_ms,
             crossfade: (!self.background_screensaver && context.visual_crossfade_allowed
                 && context.visual_group_order().is_none())
                 .then_some(self.crossfade),
+            automatic_crossfade: context.automatic_visual_crossfade(self.id),
             loop_count: self.loop_count,
             initial_seek_action_ms: self.initial_seek_action_ms.take(),
             start_ms,
@@ -889,6 +887,8 @@ impl Cue for VideoCue {
         // decoded off-screen, so starting it is a reveal — reloading would
         // throw away exactly the work the Load was for.
         if self.preloaded {
+            self.play_generation = self.play_generation.wrapping_add(1);
+            self.auto_continue_fired = false;
             return self.resume(context);
         }
 
@@ -1037,7 +1037,10 @@ impl Cue for VideoCue {
                 if self.preloaded {
                     context.output_engine.set_voice_layer_order(vid, context.visual_group_order());
                 }
-                let revealed = self.preloaded && context.output_engine.start_preloaded(vid);
+                let revealed = self.preloaded
+                    && (context.automatic_visual_crossfade(self.id).is_some_and(|fade| {
+                        context.output_engine.crossfade_preloaded(vid, fade, self.layer_style)
+                    }) || context.output_engine.start_preloaded(vid));
                 if !revealed {
                     context.output_engine.resume_voice(vid)?;
                 }
@@ -1183,6 +1186,10 @@ impl Cue for VideoCue {
                 log::warn!("VideoCue '{}' failed to start action: {e}", self.name);
             }
         }
+        if self.active_voice_id.is_some_and(|voice| context.output_engine.is_waiting_for_crossfade_reveal(voice)) {
+            self.action_started_at = Some(Instant::now());
+            return Ok(());
+        }
         self.tick_eof_fade(context);
         Ok(())
     }
@@ -1276,6 +1283,29 @@ impl Cue for VideoCue {
     // -----------------------------------------------------------------------
     // Runtime helpers
     // -----------------------------------------------------------------------
+
+    fn visual_crossfade_remaining(&self, context: &CueContext) -> Option<Duration> {
+        let duration = self.duration()?;
+        if self.loop_count == 0 && self.slices.is_empty() {
+            let (start_ms, end_ms) = media_bounds_ms(self.cached_duration, self.start_time, self.end_time);
+            // mpv's time-pos is in file coordinates, including the trim start.
+            let position = context.output_engine.crossfade_video_position(self.active_voice_id?)?;
+            let remaining = end_ms.saturating_sub(position.max(start_ms));
+            return Some(Duration::from_millis(remaining).div_f64(self.effective_rate()));
+        }
+        Some(duration.saturating_sub(self.action_elapsed()))
+    }
+
+    fn visual_crossfade_settings(&self) -> Option<(VisualCrossfade, VisualCrossfadeRoute<'_>)> {
+        if self.background_screensaver || self.file_path.as_ref()?.as_os_str().is_empty() {
+            return None;
+        }
+        Some((self.crossfade, VisualCrossfadeRoute {
+            output_id: self.output_id.as_deref(),
+            output_ids: &self.output_ids,
+            layer_style: self.layer_style,
+        }))
+    }
 
     fn playing_voice_id(&self) -> Option<CueId> {
         self.active_voice_id

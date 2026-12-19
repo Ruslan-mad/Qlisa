@@ -1,0 +1,165 @@
+.cue-history-trigger {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 7px;
+  padding: 8px 13px;
+  border: 1px solid var(--wc-border-strong);
+  border-radius: 6px;
+  background: var(--wc-bg-hover);
+  color: var(--wc-text);
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.cue-history-badge {
+  width: 25px;
+  flex-shrink: 0;
+  color: var(--wc-accent);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+
+@media (max-width: 1100px) {
+  .cue-history-trigger {
+    gap: 2px;
+    padding-inline: 8px;
+  }
+
+  .cue-history-trigger-label {
+    display: none;
+  }
+}
+
+.cue-history-badge[data-error="true"],
+.cue-history-error {
+  color: var(--wc-danger, #ef6c6c);
+}
+
+.cue-history-panel {
+  box-sizing: border-box;
+  background: var(--wc-bg-surface);
+  color: var(--wc-text);
+  border: 1px solid var(--wc-border-strong);
+  border-radius: 8px;
+  box-shadow: 0 10px 32px rgb(0 0 0 / 45%);
+  font-size: 13px;
+}
+
+.cue-history-panel {
+  position: fixed;
+  z-index: 2147483647;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  outline: none;
+}
+
+.cue-history-panel header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--wc-border);
+}
+
+.cue-history-body {
+  padding: 0 12px 10px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.cue-history-body h3 {
+  margin: 12px 0 6px;
+  font-size: 12px;
+}
+
+.cue-history-jobs-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.cue-history-body p {
+  margin: 6px 0;
+  color: var(--wc-text-muted);
+  font-size: 12px;
+}
+
+.cue-history-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 8px;
+  padding: 7px 0;
+  border-top: 1px solid var(--wc-border);
+}
+
+.cue-history-row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cue-history-row small {
+  display: block;
+  margin-top: 2px;
+  color: var(--wc-text-muted);
+}
+
+.cue-history-body .cue-history-error {
+  color: var(--wc-danger, #ef6c6c);
+}
+
+.cue-history-row progress {
+  display: block;
+  max-width: 100%;
+  height: 6px;
+  margin-top: 5px;
+  accent-color: var(--wc-accent);
+}
+
+.cue-history-panel button {
+  flex-shrink: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--wc-border-strong);
+  border-radius: 4px;
+  background: var(--wc-bg-hover);
+  color: var(--wc-text);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.cue-history-panel button:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+.cue-history-panel header button {
+  display: flex;
+  padding: 4px;
+  border-color: transparent;
+}
+
+.cue-history-badge[data-finished="true"] {
+  color: var(--wc-text-muted);
+}
+
+.cue-history-row > .cue-history-job-summary {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 4px;
+  border-color: transparent;
+  background: transparent;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.cue-history-job-summary:not(:disabled):hover {
+  background: var(--wc-bg-hover);
+}

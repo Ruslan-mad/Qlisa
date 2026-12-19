@@ -30,6 +30,7 @@ use crate::engine::AudioEngine;
 
 use super::blend::BlendMode;
 use super::color_correction::ColorCorrection;
+use super::image_effect::{ImageEffect, ImageEffectPlayback};
 use super::types::{LayerOrder, LayerOrderKey, LayerStyle, MpvCtx, OutputStatus, VideoGeometry, VoiceId};
 use super::{cs, get_prop_i64, opt_str};
 use crossbeam_channel::Sender;
@@ -135,6 +136,13 @@ impl SlotRegistry {
                 .unwrap_or(false)
         })
     }
+    pub(super) fn can_allocate_without_eviction(&self) -> bool {
+        let slots = self.all_slots();
+        slots.len() < MAX_VIDEO_SLOTS || slots.iter().any(|slot| {
+            slot.state.lock().ok().is_some_and(|state| state.voice_id.is_none() && !state.pending_unload)
+        })
+    }
+
     pub(super) fn acquire(
         self: &Arc<Self>,
         lib: &Arc<MpvLib>,
@@ -181,6 +189,7 @@ pub(super) struct OpacityAnim {
     pub target: f32,
     pub duration_ms: u32,
     pub started_at: Instant,
+    paused_at: Option<Instant>,
 }
 
 impl OpacityAnim {
@@ -191,6 +200,7 @@ impl OpacityAnim {
             target: v,
             duration_ms: 0,
             started_at: Instant::now(),
+            paused_at: None,
         }
     }
 
@@ -198,7 +208,7 @@ impl OpacityAnim {
         self.start = self.current;
         self.target = target.clamp(0.0, 1.0);
         self.duration_ms = duration_ms;
-        self.started_at = Instant::now();
+        self.started_at = self.paused_at.unwrap_or_else(Instant::now);
     }
 
     pub(super) fn set(&mut self, v: f32) {
@@ -214,6 +224,9 @@ impl OpacityAnim {
         if (self.current - self.target).abs() < f32::EPSILON {
             return (self.current, false);
         }
+        if self.paused_at.is_some() {
+            return (self.current, false);
+        }
         let t = if self.duration_ms == 0 {
             1.0
         } else {
@@ -225,6 +238,14 @@ impl OpacityAnim {
             self.current = self.target;
         }
         (self.current, done)
+    }
+
+    fn set_paused(&mut self, pause: bool) {
+        if pause {
+            self.paused_at.get_or_insert_with(Instant::now);
+        } else if let Some(paused_at) = self.paused_at.take() {
+            self.started_at += paused_at.elapsed();
+        }
     }
 
     pub(super) fn is_animating(&self) -> bool {
@@ -246,6 +267,8 @@ pub(super) struct SlotState {
     pub audio_voice_id: Option<VoiceId>,
     /// Cue geometry, read by the compositor for the post-layout clip mask.
     pub geometry: VideoGeometry,
+    pub image_effect: Option<ImageEffectPlayback>,
+    pub black_bars: bool,
     /// Slide-relative frame for imported presentation video, if enabled.
     pub presentation_video_layout: Option<PresentationVideoLayout>,
     /// Decoder display aspect and container rotation for the current source.
@@ -261,6 +284,8 @@ pub(super) struct SlotState {
     pub crossfade_out_ms: Option<u32>,
     pub crossfade_deferred: bool,
     pub crossfade_ready: bool,
+    operator_paused: bool,
+    automatic_crossfade_hold: bool,
     /// The cue's base opacity; the animation multiplies against it.
     pub base_opacity: f32,
     /// Runtime opacity animation (0 → base on reveal, → 0 on stop).
@@ -321,11 +346,22 @@ pub(super) struct SlicePlan {
 }
 
 impl SlotState {
+    pub(super) fn uses_image_effect(&self) -> bool {
+        self.image_effect.as_ref().is_some_and(|playback| playback.effect.is_active())
+    }
+
+    pub(super) fn image_effect_is_animating(&self) -> bool {
+        self.voice_id.is_some() && (self.anim.current > 0.0 || self.anim.target > 0.0) && !self.pending_unload
+            && self.image_effect.as_ref().is_some_and(ImageEffectPlayback::is_animating)
+    }
+
     fn idle() -> Self {
         Self {
             voice_id: None,
             audio_voice_id: None,
             geometry: VideoGeometry::default(),
+            image_effect: None,
+            black_bars: false,
             presentation_video_layout: None,
             source_aspect: 0.0,
             source_rotation: 0,
@@ -338,6 +374,8 @@ impl SlotState {
             crossfade_out_ms: None,
             crossfade_deferred: false,
             crossfade_ready: false,
+            operator_paused: false,
+            automatic_crossfade_hold: false,
             pending_reveal: None,
             reveal_deadline: None,
             pending_seek_ms: None,
@@ -443,6 +481,8 @@ pub(super) struct VideoSlot {
     pub render_ctx: AtomicPtr<c_void>,
     /// Set at creation; cleared by the render thread once `render_ctx` is up.
     pub needs_render_init: AtomicBool,
+    /// Re-render the cached still after switching between mpv layout and source UVs.
+    pub refresh_frame: AtomicBool,
     /// Set before `quit` + `wakeup`; the event loop checks it before handling
     /// an event so it cannot issue another raw mpv call during retirement.
     event_shutdown: AtomicBool,
@@ -575,6 +615,15 @@ pub(super) fn acquire_slot(
     lib: &Arc<MpvLib>,
     audio_engine: &Arc<AudioEngine>,
 ) -> Result<Arc<VideoSlot>> {
+    acquire_slot_for_load(registry, lib, audio_engine, true)
+}
+
+pub(super) fn acquire_slot_for_load(
+    registry: &Arc<SlotRegistry>,
+    lib: &Arc<MpvLib>,
+    audio_engine: &Arc<AudioEngine>,
+    allow_eviction: bool,
+) -> Result<Arc<VideoSlot>> {
     // 1. Reuse an idle slot.
     for slot in registry.all_slots() {
         if let Ok(st) = slot.state.lock() {
@@ -588,6 +637,10 @@ pub(super) fn acquire_slot(
     let count = registry.slots.read().map(|v| v.len()).unwrap_or(0);
     if count < MAX_VIDEO_SLOTS {
         return create_slot(registry, lib, audio_engine);
+    }
+
+    if !allow_eviction {
+        anyhow::bail!("No free video slot for the transition");
     }
 
     // 3. Steal the oldest loaded content. Group order is not age: a delayed
@@ -661,6 +714,7 @@ fn create_slot(
         state: Mutex::new(SlotState::idle()),
         render_ctx: AtomicPtr::new(std::ptr::null_mut()),
         needs_render_init: AtomicBool::new(true),
+        refresh_frame: AtomicBool::new(false),
         event_shutdown: AtomicBool::new(false),
         event_thread: Mutex::new(None),
         event_exit: Arc::new(SlotEventExit::default()),
@@ -777,6 +831,7 @@ pub(super) struct SlotLoad {
     pub audio_voice_id: Option<VoiceId>,
     pub url: String,
     pub is_image: bool,
+    pub image_effect: Option<ImageEffect>,
     pub playback_rate: f64,
     pub fade_in_ms: u32,
     pub crossfade_out_ms: Option<u32>,
@@ -867,7 +922,8 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
     };
     let lib = &slot.lib;
     let ctx = slot.mpv_ctx.0;
-    set_background_color(lib, ctx, load.layer_style.black_bars);
+    let active_effect = load.image_effect.as_ref().is_some_and(ImageEffect::is_active);
+    set_background_color(lib, ctx, load.layer_style.black_bars && !active_effect);
 
     {
         let Ok(mut st) = slot.state.lock() else {
@@ -877,6 +933,10 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
         st.voice_id = Some(load.voice_id);
         st.audio_voice_id = load.audio_voice_id;
         st.geometry = load.geometry;
+        st.image_effect = load.image_effect.map(|effect| {
+            ImageEffectPlayback::new(effect, !load.preload && !load.defer_crossfade)
+        });
+        st.black_bars = load.layer_style.black_bars;
         st.presentation_video_layout = load.presentation_video_layout;
         st.source_aspect = 0.0;
         st.source_rotation = 0;
@@ -911,8 +971,11 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
         };
         st.preloaded = load.preload;
         st.crossfade_out_ms = load.crossfade_out_ms;
+        st.anim.set_paused(false);
         st.crossfade_deferred = load.defer_crossfade;
         st.crossfade_ready = false;
+        st.operator_paused = false;
+        st.automatic_crossfade_hold = false;
         if load.preload {
             // Preload: decode into the slot but keep it dark and paused. The
             // reveal is armed here and released by `start_preloaded`, so an
@@ -941,7 +1004,7 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
     }
 
     // Per-slot scalar geometry; crop remains a compositor mask.
-    super::apply_scalar_geometry(lib, ctx, &load.geometry);
+    apply_image_layout(lib, ctx, &load.geometry, active_effect);
 
     unsafe {
         let keep_open = if load.hold_last_frame && !load.is_image {
@@ -1180,9 +1243,7 @@ fn seek_position_reached(actual_ms: Option<u64>, expected_ms: u64) -> bool {
 /// still exposing the paused-load frame at zero.
 fn reveal_if_seeked(slot: &Arc<VideoSlot>) -> bool {
     let expected = match slot.state.lock() {
-        Ok(state) if state.pending_reveal.is_some() && !state.preloaded => {
-            state.reveal_after_seek_ms
-        }
+        Ok(state) if state.pending_reveal.is_some() => state.reveal_after_seek_ms,
         _ => return false,
     };
     if let Some(expected_ms) = expected {
@@ -1207,6 +1268,8 @@ pub(super) fn begin_stop(slot: &Arc<VideoSlot>, visual_fade_ms: u32) {
         st.reveal_deadline = None;
         st.preloaded = false;
         st.pending_unload = true;
+        st.automatic_crossfade_hold = false;
+        st.anim.set_paused(false);
         st.audio_voice_id = None; // caller owns the audio stop
         if visual_fade_ms == 0 {
             st.anim.set(0.0);
@@ -1229,7 +1292,7 @@ pub(super) fn tick_slot(slot: &Arc<VideoSlot>) -> (f32, bool) {
         match (st.pending_reveal, st.reveal_deadline) {
             // A preloaded slot is *meant* to sit there dark and paused, so the
             // watchdog must never drag it on screen.
-            _ if st.preloaded || st.crossfade_deferred => false,
+            _ if st.preloaded => false,
             (Some(_), Some(deadline)) if Instant::now() >= deadline => {
                 st.reveal_deadline = None;
                 true
@@ -1320,15 +1383,21 @@ fn reveal(slot: &Arc<VideoSlot>) {
         let Ok(mut st) = slot.state.lock() else {
             return;
         };
-        if st.crossfade_deferred && st.pending_reveal.is_some() {
+        if (st.preloaded || st.crossfade_deferred) && st.pending_reveal.is_some() {
             st.crossfade_ready = st.file_loaded;
             st.reveal_deadline = None;
+            return;
+        }
+        if st.operator_paused && st.crossfade_ready {
             return;
         }
         let Some(fade) = st.pending_reveal.take() else {
             return;
         };
         st.reveal_deadline = None;
+        if let Some(effect) = &mut st.image_effect {
+            effect.set_running(true);
+        }
         (fade, st.base_opacity, st.audio_voice_id)
     };
 
@@ -1352,6 +1421,60 @@ fn reveal(slot: &Arc<VideoSlot>) {
 // ---------------------------------------------------------------------------
 // Live property updates
 // ---------------------------------------------------------------------------
+
+pub(super) fn set_crossfade_hold(slot: &Arc<VideoSlot>, voice: VoiceId, hold: bool) -> bool {
+    if !slot.accepts_mpv_calls() {
+        return false;
+    }
+    let keep_open = {
+        let Ok(mut state) = slot.state.lock() else { return false };
+        if state.voice_id != Some(voice) {
+            return false;
+        }
+        state.automatic_crossfade_hold = hold;
+        hold || state.hold_last_frame
+    };
+    let reached_eof = !keep_open
+        && unsafe { get_prop_flag(&slot.lib, slot.mpv_ctx.0, "eof-reached") } == Some(true);
+    unsafe {
+        (slot.lib.mpv_set_property_string)(
+            slot.mpv_ctx.0, cs("keep-open").as_ptr(), cs(if keep_open { "yes" } else { "no" }).as_ptr(),
+        );
+    }
+    reached_eof
+}
+
+pub(super) fn mark_crossfade_paused(slot: &Arc<VideoSlot>, voice: VoiceId, paused: bool) -> bool {
+    let (deferred, ready) = {
+        let Ok(mut state) = slot.state.lock() else { return false };
+        if state.voice_id != Some(voice) {
+            return false;
+        }
+        state.operator_paused = paused;
+        let running = !paused && !state.preloaded && !state.crossfade_deferred;
+        if let Some(effect) = &mut state.image_effect {
+            effect.set_running(running);
+        }
+        (state.crossfade_deferred, state.crossfade_ready)
+    };
+    if !paused && !deferred && ready {
+        reveal(slot);
+    }
+    deferred
+}
+
+pub(super) fn crossfade_is_paused(slot: &Arc<VideoSlot>, voice: VoiceId) -> bool {
+    slot.state.lock().ok()
+        .is_some_and(|state| state.voice_id == Some(voice) && state.operator_paused)
+}
+
+pub(super) fn pause_crossfade_animation(slot: &Arc<VideoSlot>, voice: VoiceId, paused: bool) {
+    if let Ok(mut state) = slot.state.lock() {
+        if state.voice_id == Some(voice) {
+            state.anim.set_paused(paused);
+        }
+    }
+}
 
 pub(super) fn fade_crossfade_out(slot: &Arc<VideoSlot>, voice: VoiceId, duration_ms: u32) {
     if let Ok(mut state) = slot.state.lock() {
@@ -1381,10 +1504,11 @@ pub(super) fn reveal_crossfade(slot: &Arc<VideoSlot>, voice: VoiceId, fade_ms: O
 /// Live-apply a cue's LayerStyle edit (opacity edits retarget the animation
 /// so a running fade is not fought).
 pub(super) fn set_layer_style(slot: &Arc<VideoSlot>, style: &LayerStyle) {
-    if slot.accepts_mpv_calls() {
-        set_background_color(&slot.lib, slot.mpv_ctx.0, style.black_bars);
-    }
     if let Ok(mut st) = slot.state.lock() {
+        if st.black_bars != style.black_bars && !st.uses_image_effect() && slot.accepts_mpv_calls() {
+            set_background_color(&slot.lib, slot.mpv_ctx.0, style.black_bars);
+        }
+        st.black_bars = style.black_bars;
         st.blend_mode = style.blend_mode;
         st.color_correction = style.color_correction.unwrap_or_default().clamped();
         let new_base = style.opacity.clamp(0.0, 1.0) as f32;
@@ -1400,6 +1524,51 @@ pub(super) fn set_layer_style(slot: &Arc<VideoSlot>, style: &LayerStyle) {
         st.base_opacity = new_base;
     }
     slot.wake();
+}
+
+fn apply_image_layout(lib: &MpvLib, ctx: *mut c_void, geometry: &VideoGeometry, effect_active: bool) {
+    if effect_active {
+        // Keep the entire source available to the inverse UV transform, even if
+        // the cue's authored fill, crop or pan would cut off part of the image.
+        let stretch = VideoGeometry { fit_mode: super::FitMode::Stretch, ..Default::default() };
+        super::apply_scalar_geometry(lib, ctx, &stretch);
+        unsafe { super::prop_str(lib, ctx, "video-rotate", "no") };
+    } else {
+        super::apply_scalar_geometry(lib, ctx, geometry);
+    }
+}
+
+pub(super) fn set_image_effect(slot: &Arc<VideoSlot>, voice: VoiceId, effect: &ImageEffect) -> bool {
+    let Ok(mut state) = slot.state.lock() else { return false };
+    if state.voice_id != Some(voice) {
+        return false;
+    }
+    let Some(playback) = &mut state.image_effect else { return false };
+    if &playback.effect == effect {
+        return false;
+    }
+    let active = effect.is_active();
+    let mode_changed = playback.effect.is_active() != active;
+    playback.effect = effect.clone();
+    let geometry = state.geometry;
+    let black_bars = state.black_bars;
+    drop(state);
+    if mode_changed {
+        set_background_color(&slot.lib, slot.mpv_ctx.0, black_bars && !active);
+        apply_image_layout(&slot.lib, slot.mpv_ctx.0, &geometry, active);
+        slot.refresh_frame.store(true, Ordering::Release);
+    }
+    true
+}
+
+pub(super) fn seek_image_effect(slot: &Arc<VideoSlot>, voice: VoiceId, position_ms: u64) -> bool {
+    let Ok(mut state) = slot.state.lock() else { return false };
+    if state.voice_id != Some(voice) {
+        return false;
+    }
+    let Some(playback) = &mut state.image_effect else { return false };
+    playback.seek(position_ms);
+    playback.effect.is_active()
 }
 
 /// Re-anchor an already-loaded visual before a preloaded cue is revealed.
@@ -1878,11 +2047,14 @@ pub(super) fn is_playing(slot: &Arc<VideoSlot>) -> bool {
     if !slot.accepts_mpv_calls() {
         return false;
     }
-    let hold_last_frame = slot
+    let (hold_last_frame, automatic_hold) = slot
         .state
         .lock()
-        .map(|state| state.hold_last_frame)
-        .unwrap_or(false);
+        .map(|state| (state.hold_last_frame, state.automatic_crossfade_hold && state.voice_id.is_some()))
+        .unwrap_or_default();
+    if automatic_hold {
+        return true;
+    }
     let name = cs("idle-active");
     let mut idle_active: i32 = 1;
     let ret = unsafe {

@@ -1263,6 +1263,8 @@ fn apply_display_preferences(next: &mut AppPreferences, prefs: DisplayPreference
     next.display.timer_position = prefs.timer_position;
     next.display.timer_margin = prefs.timer_margin;
     next.display.cue_color_style = prefs.cue_color_style;
+    next.display.cue_selection_highlight = prefs.cue_selection_highlight;
+    next.display.cue_selection_highlight.normalize();
     next.display.show_live_panel = prefs.show_live_panel;
     next.display.show_slice_panel = prefs.show_slice_panel;
     next.display.clip_editor_active_tab = prefs.clip_editor_active_tab;

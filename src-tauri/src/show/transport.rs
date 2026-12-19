@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use crate::cue::{
     context::CueContext,
     control_cue::ControlAction,
+    traits::plan_visual_crossfade,
     types::{ContinueMode, CueId, CueState, CueType, NumberStartStopMode},
 };
 use crate::engine::ring_command::{FadeCurve, VoiceId};
@@ -933,10 +934,8 @@ impl Transport {
         // Advance playhead before triggering (matches QLab behaviour).
         cue_lists[list_index].advance_playhead();
 
-        // Stop any running cues that should automatically stop on the next GO
-        // (only the Text Cue opts in — visual cues are layers and never
-        // auto-stop each other).  If a visual type ever opts back in, it only
-        // stops when the incoming cue is also visual.
+        // Stop any running cues that should automatically stop on the next GO.
+        // Visual cues that opt in only stop when the incoming cue is visual.
         let incoming_is_timer = cue_lists[list_index].get(&cue_id).is_some_and(|c| c.cue_type() == CueType::Timer);
         let incoming_is_visual = cue_lists[list_index]
             .get(&cue_id)
@@ -1268,6 +1267,40 @@ impl Transport {
         GoResult { triggered, fired, stopped }
     }
 
+    pub(crate) fn continue_visual_crossfade(
+        &mut self,
+        cue_lists: &mut [CueList],
+        list_index: usize,
+        source_id: CueId,
+    ) -> Result<GoResult> {
+        let list = &cue_lists[list_index];
+        let fade_target = (|| {
+            let plan = list.continuation_plan(source_id)?;
+            let source = list.get(&source_id)?;
+            if source.continue_mode() != ContinueMode::AutoFollow
+                || source.play_generation() != plan.source_generation
+            {
+                return None;
+            }
+            let target_id = list.next_continuation_target(plan)?;
+            let target = list.get(&target_id)?;
+            Some((target_id, plan_visual_crossfade(source, target, &self.context)?))
+        })();
+        let Some((target_id, fade)) = fade_target else {
+            return Ok(Self::empty_go_result());
+        };
+        let playhead = list.playhead_cue_id;
+        cue_lists[list_index].playhead_cue_id = Some(target_id);
+        let mut transport = Transport::new(self.context.with_automatic_visual_crossfade(target_id, fade));
+        let result = transport.go_in_lists(cue_lists, list_index);
+        if result.is_ok() {
+            cue_lists[list_index].take_continuation_plan(source_id);
+        } else {
+            cue_lists[list_index].playhead_cue_id = playhead;
+        }
+        result
+    }
+
     /// Dispatch a delayed continuation from its source list. The source's
     /// generation and token are checked before the frozen successor is read.
     pub fn continue_from_source_in_workspace(
@@ -1492,14 +1525,38 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
-        cue::{group_cue::GroupCue, timer_cue::TimerCue, traits::{Cue, RuntimeState}, types::CueState},
+        cue::{group_cue::GroupCue, text_cue::TextCue, timer_cue::TimerCue, video_cue::VideoCue, traits::{Cue, RuntimeState}, types::CueState},
         engine::{audio_engine::AudioEngine, dmx_engine::DmxEngine, engine_traits::OutputEngineApi, output_engine::ContentRequest},
         preferences::MachineAudioConfig,
     };
 
-    struct NullOutput;
-    impl OutputEngineApi for NullOutput {
-        fn show_content(&self, _req: ContentRequest<'_>) -> Result<Uuid> { anyhow::bail!("unused") }
+    #[derive(Default)]
+    struct RecordingOutput {
+        position_ms: std::sync::atomic::AtomicU64,
+        starts: std::sync::Mutex<Vec<(VoiceId, bool, Option<crate::engine::output_engine::AutomaticVisualCrossfade>)>>,
+    }
+
+    impl OutputEngineApi for RecordingOutput {
+        fn show_content(&self, req: ContentRequest<'_>) -> Result<Uuid> {
+            let voice = Uuid::new_v4();
+            self.starts.lock().unwrap().push((voice, req.preload, req.automatic_crossfade));
+            Ok(voice)
+        }
+        fn can_automatically_crossfade(
+            &self, outgoing: VoiceId, route: crate::engine::output_engine::VisualCrossfadeRoute<'_>, _needs_slot: bool,
+        ) -> bool {
+            route.output_id == Some("main") && self.starts.lock().unwrap().iter().any(|(voice, _, _)| *voice == outgoing)
+        }
+        fn crossfade_video_position(&self, _voice: VoiceId) -> Option<u64> {
+            Some(self.position_ms.load(std::sync::atomic::Ordering::Relaxed))
+        }
+        fn crossfade_preloaded(
+            &self, incoming: VoiceId, fade: crate::engine::output_engine::AutomaticVisualCrossfade,
+            _style: crate::engine::output_engine::LayerStyle,
+        ) -> bool {
+            self.starts.lock().unwrap().push((incoming, false, Some(fade)));
+            true
+        }
         fn stop_content(&self, _voice_id: Uuid, _visual_fade_ms: u32, _audio_fade_ms: u32) {}
         fn hard_stop_current(&self) {}
         fn panic_stop(&self) {}
@@ -1519,12 +1576,96 @@ mod tests {
     }
 
     fn test_context() -> CueContext {
+        context_with_output(Arc::new(RecordingOutput::default()))
+    }
+
+    fn context_with_output(output: Arc<RecordingOutput>) -> CueContext {
         let (events, _receiver) = unbounded();
         CueContext::new(
-            AudioEngine::new_silent(&MachineAudioConfig::default()), Arc::new(NullOutput), events, 0,
+            AudioEngine::new_silent(&MachineAudioConfig::default()), output, events, 0,
             Vec::new(), None, None, Vec::new(), Arc::new(DmxEngine::new()),
             Vec::new(), Vec::new(), Vec::new(), 256,
         )
+    }
+
+    #[test]
+    fn automatic_crossfade_go_starts_the_next_video_once_with_or_without_preload() {
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        for preloaded in [false, true] {
+            let output = Arc::new(RecordingOutput::default());
+            let context = context_with_output(output.clone());
+            let mut transport = Transport::new(context.clone());
+            let mut source = VideoCue::new();
+            source.file_path = Some("first.mp4".into());
+            source.output_id = Some("main".into());
+            source.start_time = Some(Duration::from_secs(3));
+            source.end_time = Some(Duration::from_secs(9));
+            source.set_runtime_duration(Duration::from_secs(10));
+            source.accept_preloaded_audio(Arc::new(vec![0.0; 480_000]), 1, 48_000, Duration::from_secs(10));
+            source.set_continue_mode(ContinueMode::AutoFollow);
+            source.crossfade.out_ms = 1_000;
+            let source_id = source.id();
+
+            let mut target = VideoCue::new();
+            target.file_path = Some("second.mp4".into());
+            target.output_id = Some("main".into());
+            target.set_runtime_duration(Duration::from_secs(10));
+            target.accept_preloaded_audio(Arc::new(vec![0.0; 480_000]), 1, 48_000, Duration::from_secs(10));
+            target.set_continue_mode(ContinueMode::AutoFollow);
+            if preloaded {
+                target.preload(&context).unwrap();
+            }
+            let target_id = target.id();
+
+            let mut overlay = TextCue::new();
+            overlay.text = "Overlay".into();
+            let overlay_id = overlay.id();
+            let mut list = CueList::new("Crossfade");
+            list.push(Box::new(source));
+            list.push(Box::new(target));
+            list.push(Box::new(overlay));
+            let mut lists = [list];
+            assert_eq!(transport.go_in_lists(&mut lists, 0).unwrap().fired, [source_id]);
+            lists[0].get_mut(&overlay_id).unwrap().go(&context).unwrap();
+            let outgoing = lists[0].get(&source_id).unwrap().playing_voice_id().unwrap();
+            output.position_ms.store(7_999, Ordering::Relaxed);
+            assert!(transport.continue_visual_crossfade(&mut lists, 0, source_id).unwrap().fired.is_empty());
+
+            output.position_ms.store(8_250, Ordering::Relaxed);
+            {
+                let source = lists[0].get_mut(&source_id).unwrap();
+                source.pause(&context).unwrap();
+            }
+            assert!(transport.continue_visual_crossfade(&mut lists, 0, source_id).unwrap().fired.is_empty());
+            lists[0].get_mut(&source_id).unwrap().resume(&context).unwrap();
+            lists[0].get_mut(&target_id).unwrap().set_pre_wait(Duration::from_millis(100));
+            assert!(transport.continue_visual_crossfade(&mut lists, 0, source_id).unwrap().fired.is_empty());
+            lists[0].get_mut(&target_id).unwrap().set_pre_wait(Duration::ZERO);
+            lists[0].get_mut(&source_id).unwrap().set_post_wait(Duration::from_millis(100));
+            assert!(transport.continue_visual_crossfade(&mut lists, 0, source_id).unwrap().fired.is_empty());
+            lists[0].get_mut(&source_id).unwrap().set_post_wait(Duration::ZERO);
+
+            assert_eq!(lists[0].get(&overlay_id).unwrap().state(), CueState::Running);
+            let result = transport.continue_visual_crossfade(&mut lists, 0, source_id).unwrap();
+            assert_eq!(result.fired, [target_id]);
+            assert_eq!(result.triggered, [target_id]);
+            assert_eq!(result.stopped, [overlay_id]);
+            assert_eq!(lists[0].get(&overlay_id).unwrap().state(), CueState::Standby);
+            assert_eq!(lists[0].get(&source_id).unwrap().state(), CueState::Running);
+            assert_eq!(lists[0].get(&target_id).unwrap().state(), CueState::Running);
+            assert!(lists[0].continuation_plan(source_id).is_none());
+            assert!(transport.continue_visual_crossfade(&mut lists, 0, source_id).unwrap().fired.is_empty());
+            let starts = output.starts.lock().unwrap();
+            assert_eq!(starts.len(), if preloaded { 3 } else { 2 });
+            let (incoming, _, fade) = starts.last().unwrap();
+            if preloaded {
+                assert_eq!(*incoming, starts[0].0);
+            }
+            let fade = fade.unwrap();
+            assert_eq!(fade.outgoing, outgoing);
+            assert_eq!(fade.duration_ms, 750);
+        }
     }
 
     #[test]
