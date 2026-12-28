@@ -1,9 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { conversionProgress, findCompletedMediaOutputJob, formatMediaDuration, isConvertibleMediaCue, mediaConversionBatchState, resolveMediaConversionEnqueueResults } from "./mediaConversionModel";
+import type { CueSummary } from "../../lib/types";
+import { buildMediaConversionRequest, conversionProgress, findCompletedMediaOutputJob, formatMediaDuration, isConvertibleMediaCue, mediaConversionBatchState, resolveMediaConversionEnqueueResults } from "./mediaConversionModel";
 
 const cue = (cue_type: "audio" | "video" | "image" | "group", file_path: string | null) => ({ cue_type, file_path } as never);
 
 describe("media conversion model", () => {
+  it("builds FPS requests per cue in mixed batches", () => {
+    const video = { id: "v", cue_type: "video", file_path: "v.mp4" } as CueSummary;
+    const image = { id: "i", cue_type: "image", file_path: "i.png" } as CueSummary;
+    const audio = { id: "a", cue_type: "audio", file_path: "a.wav" } as CueSummary;
+    const mk = (item: CueSummary, mode: "optimize" | "size", fps: "auto" | "original" | "25" | "30" | "50" | "60" = "auto") => buildMediaConversionRequest(item, mode, 2, "720p", "jpg", fps);
+
+    expect(mk(video, "optimize")).toMatchObject({ cue_id: "v", target_fps: "auto", max_resolution: null, image_format: null, quality: null });
+    expect(mk(video, "size", "25")).toMatchObject({ cue_id: "v", target_fps: "25", max_resolution: 720, image_format: null, quality: 2 });
+    expect(mk(video, "size", "original").target_fps).toBe("original");
+    expect(mk(image, "size", "60")).toMatchObject({ cue_id: "i", target_fps: null, max_resolution: 720, image_format: "jpg", quality: 2 });
+    expect(mk(audio, "size", "50")).toMatchObject({ cue_id: "a", target_fps: null, max_resolution: null, image_format: null, quality: 2 });
+    expect([video, image, audio].map((item) => mk(item, "size").target_fps)).toEqual(["auto", null, null]);
+  });
   it("only enables conversion for file-backed audio/video cues", () => {
     expect(isConvertibleMediaCue(cue("audio", "a.wav"))).toBe(true);
     expect(isConvertibleMediaCue(cue("video", "v.mov"))).toBe(true);

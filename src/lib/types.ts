@@ -408,6 +408,7 @@ export interface MediaConversionRequest {
   quality: number | null;
   max_resolution: number | null;
   image_format?: MediaConversionImageFormat | null;
+  target_fps: "auto" | "original" | "25" | "30" | "50" | "60" | null;
 }
 
 export interface MediaConversionJob {

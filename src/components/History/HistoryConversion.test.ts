@@ -6,12 +6,13 @@ import { setLocale } from "../../i18n";
 import type { CueSummary, MediaConversionJob } from "../../lib/types";
 import { useMediaConversionStore } from "../../stores/mediaConversionStore";
 import { DetachedMediaConversionDialog, MediaConverterDialog } from "../MediaConversion/MediaConverterDialog";
-import { requestMediaConversionDialog, resolveMediaConversionDialog, subscribeToMediaConversionDialogs } from "../MediaConversion/mediaConversionModel";
+import { buildMediaConversionRequest, requestMediaConversionDialog, resolveMediaConversionDialog, subscribeToMediaConversionDialogs } from "../MediaConversion/mediaConversionModel";
 import { HistoryConversionRow } from "./HistoryButton";
 import { historyPopoverPosition } from "./historyModel";
 
 const video = { id: "video", name: "Red video", cue_type: "video", file_path: "red.mp4" } as CueSummary;
 const audio = { id: "audio", name: "Mono audio", cue_type: "audio", file_path: "mono.m4a" } as CueSummary;
+const image = { id: "image", name: "Still", cue_type: "image", file_path: "still.png" } as CueSummary;
 const group = { id: "group", cue_type: "group", children: [video, audio] } as CueSummary;
 const completed: MediaConversionJob = {
   id: "earlier", cue_id: video.id, input_path: "C:\\media\\red.mp4", output_path: "converted-red.mp4",
@@ -99,6 +100,28 @@ describe("media conversion in History", () => {
     const detached = renderToStaticMarkup(createElement(DetachedMediaConversionDialog, { initialJob: missing.job!, onClose: close }));
     expect(detached).toContain("Open output folder");
     expect(detached).not.toContain("Replace cue media");
+  });
+
+  it("shows the 30 FPS hint only when the selection contains video", () => {
+    setLocale("en");
+    const render = (primary: CueSummary, cues?: CueSummary[]) => renderToStaticMarkup(createElement(MediaConverterDialog, {
+      cue: primary, cues, onClose: close, onRefresh: vi.fn(),
+    }));
+    expect(render(video)).toContain("at most 30 FPS");
+    expect(render(image, [image, video])).toContain("at most 30 FPS");
+    expect(render(image)).not.toContain("at most 30 FPS");
+    expect(render(audio)).not.toContain("at most 30 FPS");
+  });
+
+  it("uses auto after changing from 60 FPS to Optimize and handles two videos plus audio", () => {
+    const build = (cue: CueSummary, mode: "size" | "optimize", fps: "auto" | "original" | "25" | "30" | "50" | "60") =>
+      buildMediaConversionRequest(cue, mode, 2, "720p", "jpg", fps);
+    expect(build(video, "size", "60").target_fps).toBe("60");
+    expect(build(video, "optimize", "60").target_fps).toBe("auto");
+    const secondVideo = { ...video, id: "video-2", file_path: "blue.mp4" } as CueSummary;
+    const groupRequests = [video, secondVideo, audio].map((cue) => build(cue, "size", "60"));
+    expect(groupRequests.map((request) => request.target_fps)).toEqual(["60", "60", null]);
+    expect(groupRequests[2].max_resolution).toBeNull();
   });
 
   it("centers the native conversion dialog despite the stage margin reset", () => {

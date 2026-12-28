@@ -1,4 +1,4 @@
-import type { CueSummary, MediaConversionJob, MediaConversionStatus, MediaInfo } from "../../lib/types";
+import type { CueSummary, MediaConversionJob, MediaConversionMode, MediaConversionRequest, MediaConversionResolution, MediaConversionStatus, MediaInfo } from "../../lib/types";
 
 const MEDIA_CONVERSION_OPEN = "media-conversion-open";
 
@@ -6,6 +6,20 @@ export type MediaConversionDialogRequest = MediaConversionJob | { cueIds: readon
 
 export function requestMediaConversionDialog(request: MediaConversionDialogRequest, target: EventTarget = window) {
   target.dispatchEvent(new CustomEvent(MEDIA_CONVERSION_OPEN, { detail: request }));
+}
+
+export function buildMediaConversionRequest(item: CueSummary, mode: MediaConversionMode, quality: number, resolution: MediaConversionResolution, imageFormat: "png" | "jpg", sizeFps: MediaConversionRequest["target_fps"]): MediaConversionRequest {
+  const isImage = item.cue_type === "image";
+  const isVideo = item.cue_type === "video";
+  return {
+    cue_id: item.id,
+    input_path: item.file_path ?? "",
+    mode,
+    quality: mode === "size" ? quality : null,
+    max_resolution: isImage || isVideo && mode === "size" ? (resolution === "original" ? null : Number.parseInt(resolution, 10)) : null,
+    image_format: isImage ? imageFormat : null,
+    target_fps: isVideo ? (mode === "optimize" ? "auto" : sizeFps) : null,
+  };
 }
 
 export function subscribeToMediaConversionDialogs(target: EventTarget, open: (request: MediaConversionDialogRequest) => void) {

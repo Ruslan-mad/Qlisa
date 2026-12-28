@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { CueSummary, MediaConversionImageFormat, MediaConversionJob, MediaConversionMode, MediaConversionQuality, MediaConversionResolution, MediaInfo } from "../../lib/types";
+import type { CueSummary, MediaConversionImageFormat, MediaConversionJob, MediaConversionMode, MediaConversionQuality, MediaConversionResolution, MediaConversionRequest, MediaInfo } from "../../lib/types";
 import { cancelMediaConversion, getMediaInfo, openMediaOutputFolder, replaceCueMedia, restoreCueMedia, startMediaConversion } from "../../lib/commands";
 import { useLocale } from "../../i18n";
 import "./MediaConverterDialog.css";
 import { dialogActionButtonStyle, dialogActionFooterStyle } from "../common/dialogActionStyles";
 import { useMediaConversionStore } from "../../stores/mediaConversionStore";
-import { conversionProgress, findCompletedMediaOutputJob, formatMediaBytes, formatMediaDuration, mediaConversionBatchState, mediaInfoFromCue, resolveMediaConversionEnqueueResults, type MediaConversionEnqueueFailure } from "./mediaConversionModel";
+import { buildMediaConversionRequest, conversionProgress, findCompletedMediaOutputJob, formatMediaBytes, formatMediaDuration, mediaConversionBatchState, mediaInfoFromCue, resolveMediaConversionEnqueueResults, type MediaConversionEnqueueFailure } from "./mediaConversionModel";
 
 export function MediaConverterDialog({
   cue,
@@ -31,6 +31,7 @@ export function MediaConverterDialog({
   const [mode, setMode] = useState<MediaConversionMode>("optimize");
   const [quality, setQuality] = useState<MediaConversionQuality>("medium");
   const [resolution, setResolution] = useState<MediaConversionResolution>("original");
+  const [sizeFps, setSizeFps] = useState<MediaConversionRequest["target_fps"]>("auto");
   const [imageFormat, setImageFormat] = useState<MediaConversionImageFormat>(() => {
     const extension = cue.file_path?.split(/[\\/.]/).pop()?.toLowerCase();
     return extension === "jpg" || extension === "jpeg" ? "jpg" : "png";
@@ -68,6 +69,9 @@ export function MediaConverterDialog({
   const isImage = cue.cue_type === "image";
   const isAudio = cue.cue_type === "audio";
   const isVideo = cue.cue_type === "video";
+  const hasVideo = selectedCues.some((item) => item.cue_type === "video");
+  const hasAudio = selectedCues.some((item) => item.cue_type === "audio");
+  const hasImage = selectedCues.some((item) => item.cue_type === "image");
 
   useEffect(() => {
     let active = true;
@@ -90,8 +94,8 @@ export function MediaConverterDialog({
 
   const resolutionOptions = useMemo(() => [
     ["original", t("mediaConversion.original")],
-    ["1080p", "До 1080px (макс. сторона)"],
-    ["720p", "До 720px (макс. сторона)"],
+    ["1080p", t("mediaConversion.max1080")],
+    ["720p", t("mediaConversion.max720")],
   ] as const, [t]);
   const compatibilityState = loading || !info.compatibility_known ? "unknown" : info.compatibility_status === "recommended" ? "recommended" : info.compatible ? "compatible" : "unsupported";
   const elapsedMs = startedAt == null ? 0 : Math.max(0, now - startedAt);
@@ -109,7 +113,6 @@ export function MediaConverterDialog({
     setError(null);
     try {
       const qualityLevel = quality === "high" ? 1 : quality === "low" ? 3 : 2;
-      const maxResolution = resolution === "original" ? null : Number.parseInt(resolution, 10);
       const requestedCues = retryCueIds
         ? selectedCues.filter((item) => retryCueIds.includes(item.id))
         : selectedCues;
@@ -117,14 +120,7 @@ export function MediaConverterDialog({
         .filter((item) => !item.file_path)
         .map((item) => ({ cue_id: item.id, cue_name: item.name, error: "Media file path is missing." }));
       const requestCues = requestedCues.filter((item) => !!item.file_path);
-      const requests = requestCues.map((item) => startMediaConversion({
-        cue_id: item.id,
-        input_path: item.file_path ?? "",
-        mode,
-        quality: mode === "size" ? qualityLevel : null,
-        max_resolution: item.cue_type === "image" || mode === "size" ? maxResolution : null,
-        image_format: item.cue_type === "image" ? imageFormat : null,
-      }));
+      const requests = requestCues.map((item) => startMediaConversion(buildMediaConversionRequest(item, mode, qualityLevel, resolution, imageFormat, sizeFps)));
       const results = await Promise.allSettled(requests);
       const { jobs: nextJobs, failures: rejectedFailures } = resolveMediaConversionEnqueueResults(requestCues, results);
       const failures = [...missingPathFailures, ...rejectedFailures];
@@ -227,31 +223,33 @@ export function MediaConverterDialog({
             <ModeButton active={mode === "optimize"} onClick={() => setMode("optimize")}>{t("mediaConversion.optimize")}</ModeButton>
             <ModeButton active={mode === "size"} onClick={() => setMode("size")}>{t("mediaConversion.size")}</ModeButton>
           </div>
-          {isImage ? <div style={formGrid}>
-            <label style={label}>{t("mediaConversion.imageFormat")}
+          {hasVideo && mode === "optimize" && <div style={{ ...muted, whiteSpace: "normal", marginTop: 6 }}>{t("mediaConversion.optimizeFpsHint")}</div>}
+          {(hasImage || mode === "size") && <div style={formGrid}>
+            {hasImage && <label style={label}>{t("mediaConversion.imageFormat")}
               <select value={imageFormat} onChange={(event) => setImageFormat(event.target.value as MediaConversionImageFormat)} style={input}>
                 <option value="png">PNG</option>
                 <option value="jpg">JPEG</option>
               </select>
-            </label>
-            <label style={label}>{t("mediaConversion.resolution")}
-              <select value={resolution} onChange={(event) => setResolution(event.target.value as MediaConversionResolution)} style={input}>
-                {resolutionOptions.map(([value, labelText]) => <option key={value} value={value}>{labelText}</option>)}
-              </select>
-            </label>
-          </div> : mode === "size" && <div style={formGrid}>
-            <label style={label}>{t("mediaConversion.quality")}
+            </label>}
+            {(hasAudio || hasVideo) && mode === "size" && <label style={{ ...label, ...(!hasImage ? { gridColumn: "1 / -1" } : {}) }}>{t("mediaConversion.quality")}
               <select value={quality} onChange={(event) => setQuality(event.target.value as MediaConversionQuality)} style={input}>
                 <option value="high">{t("mediaConversion.high")}</option>
                 <option value="medium">{t("mediaConversion.optimal")}</option>
                 <option value="low">{t("mediaConversion.compact")}</option>
               </select>
-            </label>
-            <label style={label}>{t("mediaConversion.resolution")}
+            </label>}
+            {(hasImage || mode === "size" && hasVideo) && <label style={label}>{t("mediaConversion.resolution")}
               <select value={resolution} onChange={(event) => setResolution(event.target.value as MediaConversionResolution)} style={input}>
                 {resolutionOptions.map(([value, labelText]) => <option key={value} value={value}>{labelText}</option>)}
               </select>
-            </label>
+            </label>}
+            {hasVideo && mode === "size" && <label style={label}>{t("mediaConversion.fps")}
+              <select value={sizeFps ?? "auto"} onChange={(event) => setSizeFps(event.target.value as MediaConversionRequest["target_fps"])} style={input}>
+                <option value="auto">{t("mediaConversion.fpsAuto")}</option>
+                <option value="original">{t("mediaConversion.original")}</option>
+                {(["25", "30", "50", "60"] as const).map((fps) => <option key={fps} value={fps}>{fps} FPS</option>)}
+              </select>
+            </label>}
           </div>}
         </section>
       )}

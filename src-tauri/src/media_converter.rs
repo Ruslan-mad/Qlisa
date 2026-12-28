@@ -49,6 +49,9 @@ pub struct MediaConversionRequest {
     /// Output format for Image Cues. Ignored for audio and video.
     #[serde(default)]
     pub image_format: Option<String>,
+    /// Video frame rate: auto, original, or one of the supported rates.
+    #[serde(default)]
+    pub target_fps: Option<String>,
 }
 
 /// The authored Cue type determines which stream should be converted.  In
@@ -435,7 +438,12 @@ impl MediaConverterManager {
                 {
                     remux_args(&input, &temp)
                 } else {
-                    preset_args(&request, &input, &temp)
+                    preset_args(
+                        &request,
+                        &input,
+                        &temp,
+                        probe.as_ref().and_then(|metadata| metadata.frame_rate),
+                    )
                 }
             }
             MediaKind::Image => image_preset_args(&request, &input, &temp, output_extension),
@@ -539,6 +547,11 @@ fn validate_request(request: &MediaConversionRequest) -> Result<(), String> {
             return Err("Image format must be png or jpeg".into());
         }
     }
+    if let Some(fps) = request.target_fps.as_deref() {
+        if !matches!(fps, "auto" | "original" | "25" | "30" | "50" | "60") {
+            return Err("Frame rate must be auto, original, 25, 30, 50, or 60".into());
+        }
+    }
     if let Some(id) = request.cue_id.as_deref() {
         Uuid::parse_str(id).map_err(|_| "Cue id is not a valid UUID".to_string())?;
     }
@@ -585,7 +598,12 @@ fn is_media_extension(path: &Path) -> bool {
 
 /// Return arguments only. Keeping this separate makes the no-shell contract
 /// easy to verify and prevents user text from becoming an FFmpeg option.
-pub fn preset_args(request: &MediaConversionRequest, input: &Path, temp: &Path) -> Vec<String> {
+pub fn preset_args(
+    request: &MediaConversionRequest,
+    input: &Path,
+    temp: &Path,
+    source_fps: Option<f64>,
+) -> Vec<String> {
     let quality = match request.mode {
         ConversionMode::Optimize => 18,
         ConversionMode::Size => match request.quality.unwrap_or(2) {
@@ -622,9 +640,21 @@ pub fn preset_args(request: &MediaConversionRequest, input: &Path, temp: &Path) 
         "192k".into(),
         "-movflags".into(),
         "+faststart".into(),
-        "-vf".into(),
-        video_preset_filter(request.max_resolution),
     ];
+    let fps_plan = requested_fps_plan(request, source_fps);
+    let fps = match fps_plan {
+        FpsPlan::Filter(rate) => Some(rate),
+        FpsPlan::CapAt30 | FpsPlan::Preserve => None,
+    };
+    args.extend([
+        "-vf".into(),
+        video_preset_filter(request.max_resolution, fps),
+    ]);
+    match fps_plan {
+        FpsPlan::CapAt30 => args.extend(["-fpsmax".into(), "30".into()]),
+        FpsPlan::Preserve => args.extend(["-fps_mode:v".into(), "passthrough".into()]),
+        FpsPlan::Filter(_) => {}
+    }
     args.extend([
         "-ar".into(),
         "48000".into(),
@@ -641,14 +671,54 @@ pub fn preset_args(request: &MediaConversionRequest, input: &Path, temp: &Path) 
 /// the video encoder, while leaving already-limited inputs at the same levels.
 /// `in_range=auto` lets FFmpeg detect the input range from its pixel format and
 /// metadata. The optional size constraint stays in this same scale operation.
-fn video_preset_filter(max_resolution: Option<u32>) -> String {
+fn video_preset_filter(max_resolution: Option<u32>, fps: Option<&str>) -> String {
     let scale = match max_resolution {
         Some(max) => format!(
             "scale=trunc(min(iw\\,{max})/2)*2:trunc(min(ih\\,{max})/2)*2:force_original_aspect_ratio=decrease:force_divisible_by=2:in_range=auto:out_range=tv"
         ),
         None => "scale=max(2\\,trunc(iw/2)*2):max(2\\,trunc(ih/2)*2):in_range=auto:out_range=tv".into(),
     };
-    format!("{scale},format=yuv420p")
+    match fps {
+        Some(fps) => format!("fps={fps},{scale},format=yuv420p"),
+        None => format!("{scale},format=yuv420p"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FpsPlan {
+    Filter(&'static str),
+    CapAt30,
+    Preserve,
+}
+
+fn requested_fps_plan(request: &MediaConversionRequest, source_fps: Option<f64>) -> FpsPlan {
+    let target = if request.mode == ConversionMode::Optimize {
+        "auto"
+    } else {
+        request.target_fps.as_deref().unwrap_or("auto")
+    };
+    match target {
+        "25" => FpsPlan::Filter("25"),
+        "30" => FpsPlan::Filter("30"),
+        "50" => FpsPlan::Filter("50"),
+        "60" => FpsPlan::Filter("60"),
+        "original" => FpsPlan::Preserve,
+        _ => match source_fps {
+            Some(rate) if rate > 30.0 => FpsPlan::Filter(if is_ntsc_high_rate(rate) {
+                "30000/1001"
+            } else {
+                "30"
+            }),
+            Some(_) => FpsPlan::Preserve,
+            None => FpsPlan::CapAt30,
+        },
+    }
+}
+
+fn is_ntsc_high_rate(rate: f64) -> bool {
+    [60_000.0 / 1_001.0, 120_000.0 / 1_001.0, 240_000.0 / 1_001.0]
+        .iter()
+        .any(|candidate| (rate - candidate).abs() < 0.02)
 }
 
 /// Encode an audio Cue without inventing a video stream.  The old generic
@@ -826,6 +896,8 @@ fn can_remux_video(request: &MediaConversionRequest, metadata: &ProbeMetadata) -
         && metadata.pixel_format.as_deref() == Some("yuv420p")
         && metadata.video_bit_depth.is_none_or(|depth| depth <= 8)
         && matches!(metadata.audio_codec.as_deref(), None | Some("aac"))
+        && requested_fps_plan(request, metadata.frame_rate) == FpsPlan::Preserve
+        && metadata.frame_rate.is_some_and(|rate| rate <= 30.0)
 }
 
 fn validate_converted_output(kind: MediaKind, metadata: &ProbeMetadata) -> Result<(), String> {
@@ -1413,9 +1485,7 @@ pub(crate) fn probe_media_path(path: &Path) -> Result<ProbeMetadata, String> {
     let audio = streams
         .iter()
         .find(|s| s.get("codec_type").and_then(|v| v.as_str()) == Some("audio"));
-    let fps = video
-        .and_then(|v| v.get("r_frame_rate").and_then(|v| v.as_str()))
-        .and_then(parse_frame_rate);
+    let fps = video.and_then(stream_frame_rate);
     Ok(ProbeMetadata {
         path: path.to_string_lossy().into_owned(),
         file_size: fs::metadata(path).map(|m| m.len()).unwrap_or(0),
@@ -1513,6 +1583,25 @@ fn parse_frame_rate(raw: &str) -> Option<f64> {
     }
     let fps = numerator / denominator;
     fps.is_finite().then_some(fps)
+}
+
+fn stream_frame_rate(stream: &serde_json::Value) -> Option<f64> {
+    let average = stream
+        .get("avg_frame_rate")
+        .and_then(|value| value.as_str())
+        .and_then(parse_frame_rate)
+        .filter(|rate| *rate > 0.0 && *rate <= 1_000.0);
+    let nominal = stream
+        .get("r_frame_rate")
+        .and_then(|value| value.as_str())
+        .and_then(parse_frame_rate)
+        // 90000 is often the stream time base, not an actual frame rate.
+        .filter(|rate| *rate > 0.0 && *rate <= 1_000.0);
+    match (average, nominal) {
+        (Some(average), _) => Some(average),
+        (None, Some(nominal)) => Some(nominal),
+        (None, None) => None,
+    }
 }
 
 pub fn analyze_compatibility(metadata: &ProbeMetadata) -> MediaCompatibility {
@@ -1963,11 +2052,13 @@ mod tests {
             quality: None,
             max_resolution: Some(1920),
             image_format: None,
+            target_fps: None,
         };
         let args = preset_args(
             &request,
             Path::new("C:/in clip.mov"),
             Path::new("C:/out.mp4"),
+            None,
         );
         assert!(args.contains(&"-i".into()));
         assert!(args.contains(&"libx264".into()));
@@ -1981,11 +2072,11 @@ mod tests {
     #[test]
     fn video_preset_filter_converts_range_without_forcing_resize() {
         assert_eq!(
-            video_preset_filter(None),
+            video_preset_filter(None, None),
             "scale=max(2\\,trunc(iw/2)*2):max(2\\,trunc(ih/2)*2):in_range=auto:out_range=tv,format=yuv420p"
         );
         assert_eq!(
-            video_preset_filter(Some(720)),
+            video_preset_filter(Some(720), None),
             "scale=trunc(min(iw\\,720)/2)*2:trunc(min(ih\\,720)/2)*2:force_original_aspect_ratio=decrease:force_divisible_by=2:in_range=auto:out_range=tv,format=yuv420p"
         );
     }
@@ -2015,6 +2106,7 @@ mod tests {
             quality: None,
             max_resolution: None,
             image_format: None,
+            target_fps: None,
         };
         assert!(can_remux_video(&request, &metadata));
         request.mode = ConversionMode::Size;
@@ -2179,8 +2271,14 @@ mod tests {
                 quality: None,
                 max_resolution,
                 image_format: None,
+                target_fps: None,
             };
-            let args = preset_args(&request, Path::new(&input), &output);
+            let args = preset_args(
+                &request,
+                Path::new(&input),
+                &output,
+                stream_frame_rate(source_stream),
+            );
             let encoded = Command::new(&ffmpeg)
                 .args(&args)
                 .output()
@@ -2427,6 +2525,7 @@ mod tests {
             quality: Some(52),
             max_resolution: None,
             image_format: None,
+            target_fps: None,
         };
         assert!(validate_request(&request).is_err());
     }
@@ -2437,6 +2536,177 @@ mod tests {
         assert_eq!(parse_frame_rate("30000/1001"), Some(30000.0 / 1001.0));
         assert_eq!(parse_frame_rate("25"), Some(25.0));
         assert_eq!(parse_frame_rate("not-a-rate"), None);
+    }
+
+    #[test]
+    fn frame_rate_probe_uses_average_and_ignores_timebase_values() {
+        let value = serde_json::json!({"avg_frame_rate": "120/1", "r_frame_rate": "90000/1"});
+        assert_eq!(stream_frame_rate(&value), Some(120.0));
+        let vfr = serde_json::json!({"avg_frame_rate": "25/1", "r_frame_rate": "60/1"});
+        assert_eq!(stream_frame_rate(&vfr), Some(25.0));
+        let missing_average = serde_json::json!({"avg_frame_rate": "0/0", "r_frame_rate": "50/1"});
+        assert_eq!(stream_frame_rate(&missing_average), Some(50.0));
+    }
+
+    #[test]
+    fn requested_frame_rate_is_allowlisted_and_deserialized_with_defaults() {
+        let mut request = MediaConversionRequest {
+            cue_id: None,
+            input_path: "input.mp4".into(),
+            mode: ConversionMode::Size,
+            quality: None,
+            max_resolution: None,
+            image_format: None,
+            target_fps: None,
+        };
+        for value in ["auto", "original", "25", "30", "50", "60"] {
+            request.target_fps = Some(value.into());
+            assert!(validate_request(&request).is_ok(), "rejected {value}");
+        }
+        request.target_fps = Some("30; -vf scale=1:1".into());
+        assert!(validate_request(&request).is_err());
+        let decoded: MediaConversionRequest = serde_json::from_value(serde_json::json!({
+            "input_path": "input.mp4",
+            "mode": "size"
+        }))
+        .unwrap();
+        assert_eq!(decoded.target_fps, None);
+    }
+
+    #[test]
+    fn auto_frame_rate_caps_high_rates_and_preserves_known_low_rates() {
+        let mut request = MediaConversionRequest {
+            cue_id: None,
+            input_path: "input.mp4".into(),
+            mode: ConversionMode::Optimize,
+            quality: None,
+            max_resolution: None,
+            image_format: None,
+            target_fps: Some("60".into()),
+        };
+        assert_eq!(
+            requested_fps_plan(&request, Some(120.0)),
+            FpsPlan::Filter("30")
+        );
+        assert_eq!(
+            requested_fps_plan(&request, Some(50.0)),
+            FpsPlan::Filter("30")
+        );
+        assert_eq!(
+            requested_fps_plan(&request, Some(60_000.0 / 1_001.0)),
+            FpsPlan::Filter("30000/1001")
+        );
+        assert_eq!(
+            requested_fps_plan(&request, Some(240_000.0 / 1_001.0)),
+            FpsPlan::Filter("30000/1001")
+        );
+        assert_eq!(requested_fps_plan(&request, Some(25.0)), FpsPlan::Preserve);
+        assert_eq!(requested_fps_plan(&request, None), FpsPlan::CapAt30);
+
+        request.mode = ConversionMode::Size;
+        request.target_fps = Some("50".into());
+        assert_eq!(
+            requested_fps_plan(&request, Some(120.0)),
+            FpsPlan::Filter("50")
+        );
+        request.target_fps = Some("original".into());
+        assert_eq!(requested_fps_plan(&request, Some(120.0)), FpsPlan::Preserve);
+    }
+
+    #[test]
+    fn encoded_auto_120fps_uses_fps_filter_before_scale_and_keeps_audio_mapping() {
+        let request = MediaConversionRequest {
+            cue_id: None,
+            input_path: "input.mp4".into(),
+            mode: ConversionMode::Optimize,
+            quality: None,
+            max_resolution: None,
+            image_format: None,
+            target_fps: None,
+        };
+        let args = preset_args(
+            &request,
+            Path::new("input.mp4"),
+            Path::new("output.mp4"),
+            Some(120.0),
+        );
+        let filter = args.windows(2).find(|pair| pair[0] == "-vf").unwrap()[1].as_str();
+        assert!(filter.starts_with("fps=30,scale="));
+        assert!(args.windows(2).any(|pair| pair == ["-map", "0:a:0?"]));
+        assert!(!args.iter().any(|arg| arg == "-fpsmax"));
+    }
+
+    /// Generates a 120 fps H.264/AAC source and runs the same argument path as
+    /// the converter. Run with `cargo test --lib media_converter::tests::ffmpeg_120fps_is_converted_to_30fps -- --ignored --exact`.
+    #[test]
+    #[ignore = "requires the bundled FFmpeg runtime with lavfi and libx264"]
+    fn ffmpeg_120fps_is_converted_to_30fps() {
+        let ffmpeg = find_ffmpeg_runtime().expect("Qlisa FFmpeg runtime is unavailable");
+        let work = std::env::temp_dir().join(format!("qlisa-fps-{}", Uuid::new_v4()));
+        fs::create_dir_all(&work).unwrap();
+        let input = work.join("source.mp4");
+        let output = work.join("converted.mp4");
+        let generated = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x240:rate=120",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                "1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&input)
+            .output()
+            .expect("generate source fixture");
+        assert!(
+            generated.status.success(),
+            "fixture generation failed: {}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let metadata = probe_media_path(&input).expect("probe generated fixture");
+        assert!(metadata.frame_rate.unwrap() > 100.0);
+        let request = MediaConversionRequest {
+            cue_id: None,
+            input_path: input.to_string_lossy().into_owned(),
+            mode: ConversionMode::Optimize,
+            quality: None,
+            max_resolution: None,
+            image_format: None,
+            target_fps: None,
+        };
+        assert!(!can_remux_video(&request, &metadata));
+        let args = preset_args(&request, &input, &output, metadata.frame_rate);
+        let converted = Command::new(&ffmpeg)
+            .args(&args)
+            .output()
+            .expect("convert fixture");
+        assert!(
+            converted.status.success(),
+            "conversion failed: {}",
+            String::from_utf8_lossy(&converted.stderr)
+        );
+        let output_metadata = probe_media_path(&output).expect("probe converted fixture");
+        let rate = output_metadata.frame_rate.unwrap();
+        assert!((rate - 30.0).abs() < 0.1, "unexpected output FPS: {rate}");
+        assert_eq!(output_metadata.audio_codec.as_deref(), Some("aac"));
+        assert!(output_metadata
+            .duration_seconds
+            .is_some_and(|duration| (0.9..=1.2).contains(&duration)));
+        let _ = fs::remove_dir_all(work);
     }
 
     #[test]
@@ -2475,6 +2745,7 @@ mod tests {
             quality: None,
             max_resolution: None,
             image_format: None,
+            target_fps: None,
         };
         let args = audio_preset_args(
             &request,
@@ -2497,6 +2768,7 @@ mod tests {
             quality: Some(3),
             max_resolution: Some(1920),
             image_format: Some("jpg".into()),
+            target_fps: None,
         };
         let args = image_preset_args(
             &request,
