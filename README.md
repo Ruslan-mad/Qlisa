@@ -5,13 +5,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ruslan-mad/Qlisa/releases/latest"><img alt="Windows 10 и 11" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white"></a>
-  <a href="https://github.com/Ruslan-mad/Qlisa/releases/latest"><img alt="Последний релиз" src="https://img.shields.io/github/v/release/Ruslan-mad/Qlisa?label=latest%20release"></a>
+  <a href="#установка"><img alt="Windows 10 и 11" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white"></a>
+  <a href="#установка"><img alt="Последний релиз" src="https://img.shields.io/github/v/release/Ruslan-mad/Qlisa?label=latest%20release"></a>
   <a href="LICENSE"><img alt="GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ruslan-mad/Qlisa/releases/latest"><strong>⬇ Скачать Qlisa для Windows</strong></a> ·
+  <a href="#установка"><strong>⬇ Скачать Qlisa для Windows</strong></a> ·
   <a href="#скриншоты">Скриншоты</a> ·
   <a href="docs/README.md">Документация</a> ·
   <a href="https://github.com/Ruslan-mad/Qlisa/issues">Сообщить об ошибке</a>
@@ -92,8 +92,6 @@ Qlisa 1.5.13 добавила команды между Cue List по UUID; Goto
 
 Qlisa 1.5.14 добавила настраиваемую строку состояния и восстановление положения, размера и состояния максимизации главного окна. [Заметки 1.5.14](docs/RELEASE_NOTES_1.5.14.md), [руководство по строке состояния](docs/status-bar.md) и [описание сохранения окна](docs/window-state.md).
 
-Qlisa 1.5.28 — текущий релиз. Для новой или офлайн-установки скачайте [полный установщик](https://github.com/Ruslan-mad/Qlisa/releases/download/v1.5.28/Qlisa_1.5.28_x64-full-setup.exe). Для обновления установленной программы используйте [компактный пакет](https://github.com/Ruslan-mad/Qlisa/releases/download/v1.5.28/Qlisa_1.5.28_x64-update-setup.exe); его же получает встроенное автообновление. Полный пакет содержит Media Runtime, автономный установщик WebView2 и официальный установщик NDI Runtime. См. [заметки 1.5.28](docs/RELEASE_NOTES_1.5.28.md) и [результаты офлайн-проверки установщика 1.5.20](docs/OFFLINE_INSTALLER_QA_1.5.20.md).
-
 Для работы во время шоу доступна тема Stage с компактным Cue List,
 раздельно скрываемыми панелями и крупными кнопками транспорта. Она вошла в
 Qlisa 1.5.12. См. [описание режима Stage](docs/flagship-theme.md)
@@ -113,9 +111,11 @@ Qlisa поддерживает MIDI, OSC, Timecode, sACN, Art-Net, NDI и SRT. C
 
 Qlisa предназначена для **Windows 10 и Windows 11**. Установщик устанавливает программу для всех пользователей компьютера в `C:\Program Files\Qlisa` и может запросить права администратора.
 
-1. Для новой или офлайн-установки используйте полный установщик из ссылки выше. Компактный пакет обновления предназначен для уже установленной программы.
+1. Откройте [последний релиз на GitHub](https://github.com/Ruslan-mad/Qlisa/releases/latest) и выберите установщик в разделе **Assets**.
+   - `-full-setup.exe` — для первой установки или установки без интернета.
+   - `-update-setup.exe` — только для обновления установленной Qlisa. Этот же пакет использует встроенное обновление.
 
-2. Запустите установщик и завершите установку.
+2. Запустите скачанный файл `.exe` и следуйте инструкциям. Файлы `.sig` содержат подписи установщиков. Скачивать их вручную не нужно.
 
 3. Запустите Qlisa. Полный установщик содержит одобренный комплект Media Runtime и автономный установщик WebView2. При пустом кэше Qlisa проверит и установит комплект; полный установщик также содержит подходящий комплект для офлайн-восстановления.
 

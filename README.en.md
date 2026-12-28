@@ -5,13 +5,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ruslan-mad/Qlisa/releases/latest"><img alt="Windows 10 and 11" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white"></a>
-  <a href="https://github.com/Ruslan-mad/Qlisa/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Ruslan-mad/Qlisa?label=latest%20release"></a>
+  <a href="#installation"><img alt="Windows 10 and 11" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white"></a>
+  <a href="#installation"><img alt="Latest release" src="https://img.shields.io/github/v/release/Ruslan-mad/Qlisa?label=latest%20release"></a>
   <a href="LICENSE"><img alt="GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ruslan-mad/Qlisa/releases/latest"><strong>⬇ Download Qlisa for Windows</strong></a> ·
+  <a href="#installation"><strong>⬇ Download Qlisa for Windows</strong></a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="docs/README.md">Documentation</a> ·
   <a href="https://github.com/Ruslan-mad/Qlisa/issues">Report an issue</a>
@@ -92,8 +92,6 @@ Qlisa 1.5.13 added UUID-based commands between Cue Lists. Goto moves the target 
 
 Qlisa 1.5.14 added a configurable status bar and restoration of the main window's position, size, and maximized state. See the [1.5.14 release notes](docs/RELEASE_NOTES_1.5.14.md), [status bar guide](docs/status-bar.md), and [window state note](docs/window-state.md).
 
-Qlisa 1.5.28 is the current release. For a new or offline installation, download the [full installer](https://github.com/Ruslan-mad/Qlisa/releases/download/v1.5.28/Qlisa_1.5.28_x64-full-setup.exe). To update an installed copy, use the [compact update package](https://github.com/Ruslan-mad/Qlisa/releases/download/v1.5.28/Qlisa_1.5.28_x64-update-setup.exe); the in-app updater uses this package. The full package includes the Media Runtime, the offline WebView2 installer, and the official NDI Runtime installer. See the [1.5.28 release notes](docs/RELEASE_NOTES_1.5.28.md) and the [offline installer QA results for 1.5.20](docs/OFFLINE_INSTALLER_QA_1.5.20.md).
-
 Qlisa 1.5.12 also introduced the Stage theme for live operation, with a
 compact Cue List, independently collapsible panels, and large transport
 controls. See the [Stage theme notes](docs/flagship-theme.md) and [1.5.12 release notes](docs/RELEASE_NOTES_1.5.12.md).
@@ -112,9 +110,11 @@ Built-in tools convert audio, video, and images. FFmpeg and ffprobe handle media
 
 Qlisa is for **Windows 10 and Windows 11**. The installer installs the app for all users under `C:\Program Files\Qlisa` and may ask for administrator rights.
 
-1. For a new or offline install, use the full installer linked above. Use the compact update package for an installed copy.
+1. Open the [latest GitHub release](https://github.com/Ruslan-mad/Qlisa/releases/latest) and choose an installer from **Assets**.
+   - `-full-setup.exe` — for a first installation or an installation without internet access.
+   - `-update-setup.exe` — only to update an installed copy of Qlisa. The in-app updater uses this package too.
 
-2. Run the installer and complete setup.
+2. Run the downloaded `.exe` file and follow the instructions. The `.sig` files contain installer signatures. You do not need to download them manually.
 
 3. Start Qlisa. The full installer contains the approved Media Runtime kit and offline WebView2 installer. Qlisa verifies and installs the kit when the cache is empty. The full installer also contains a matching kit for offline repair.
 
